@@ -22,8 +22,8 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/blood"
           cd "$RUNNER_TEMP/blood"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz" -o compiler.tar.gz
-          echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  compiler.tar.gz" | sha256sum -c -
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-linux-x86_64.tar.gz" -o compiler.tar.gz
+          echo "84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7  compiler.tar.gz" | sha256sum -c -
           tar -xzf compiler.tar.gz
           echo "$PWD" >> "$GITHUB_PATH"
       - name: Fetch the locked dependencies
