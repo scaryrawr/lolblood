@@ -99,18 +99,18 @@ pub fn style_attrs(st: vt.Style) -> u16 {
     a
 }
 
-/// Blend a ripple red (`ripple`) into an explicit cell background (`base`)
+/// Blend a blood red (`red`) into an explicit cell background (`base`)
 /// with strength `t` (clamped to 0..1), per RGB channel.
-pub fn blend_bg(base: u32, ripple: u32, t: f64) -> u32 {
+pub fn blend_bg(base: u32, red: u32, t: f64) -> u32 {
     let a: f64 = if t > 1.0 { 1.0 } else { if t < 0.0 { 0.0 } else { t } }
     let a255: u32 = (a * 255.0).to_u32()
     let inv: u32 = 255 - a255
     let br: u32 = (base >> 16) & 0xFF
     let bg0: u32 = (base >> 8) & 0xFF
     let bb: u32 = base & 0xFF
-    let rr: u32 = (ripple >> 16) & 0xFF
-    let rg: u32 = (ripple >> 8) & 0xFF
-    let rb: u32 = ripple & 0xFF
+    let rr: u32 = (red >> 16) & 0xFF
+    let rg: u32 = (red >> 8) & 0xFF
+    let rb: u32 = red & 0xFF
     pack_rgb((br * inv + rr * a255) / 255, (bg0 * inv + rg * a255) / 255, (bb * inv + rb * a255) / 255)
 }
 
@@ -200,10 +200,10 @@ pub fn Renderer.mode_delta(r: Renderer, modes: vt.Modes) -> bool {
 /// Render one frame as a minimal diff against the last emitted screen.
 ///
 /// Original glyphs, foreground colors and attributes are reproduced exactly;
-/// ripple backgrounds are painted wherever the field is strong enough —
+/// blood backgrounds are painted wherever the field is strong enough —
 /// onto whitespace cells outright, and behind glyphs as a tint (blended when
 /// the cell carries an explicit background) — so the piped tool's text stays
-/// readable while rings sweep over it. Each frame is wrapped in DEC
+/// readable while stains sweep over it. Each frame is wrapped in DEC
 /// synchronized update markers to avoid tearing.
 pub fn Renderer.render_frame(mut r: Renderer, samples: [CellSample], intensity: [f64], modes: vt.Modes, mut out: std.bytes.Bytes) {
     out.push_str("\x1b[?2026h")
@@ -228,7 +228,7 @@ pub fn Renderer.render_frame(mut r: Renderer, samples: [CellSample], intensity: 
         }
         r.last_cursor_visible = modes.cursor_visible
     }
-    // effective target style per cell: ripple backgrounds paint whitespace
+    // effective target style per cell: blood backgrounds paint whitespace
     // outright and tint content cells (blended over explicit backgrounds)
     let n: u64 = r.rows * r.cols
     let t_style: Vec<u64> = Vec.with_capacity(n)

@@ -1,81 +1,190 @@
 namespace lolblood
 
-/// One blood ripple: an expanding ring centered at `(x, y)` (cell coordinates,
-/// x = column, y = row). `amp` drives brightness and expansion speed; `sigma`
-/// is the ring width. Amplitude decays every frame until the ring is culled.
+/// One piece of blood in the field: a splat (soaking stain), a satellite
+/// droplet flicked beside it, or a drip falling under gravity. Coordinates
+/// are cells (x = column, y = row). `sigma` is the blob width, `growth` its
+/// per-frame spread, `decay` its per-frame amplitude multiplier and `vy` its
+/// downward velocity — non-zero only for drips, which stretch into streaks
+/// and are culled once they fall off the bottom. `axis` smears the blob
+/// along the axis of motion so a moving source leaves a streak behind it.
 @derive(Copy)
 pub struct Ripple {
     pub x: f64,
     pub y: f64,
-    pub radius: f64,
     pub amp: f64,
     pub sigma: f64,
+    pub growth: f64,
+    pub decay: f64,
+    pub vy: f64,
+    pub axis: u8,
 }
 
-/// Most rings alive at once; the weakest ring yields to a stronger newcomer.
-pub const MAX_RIPPLES: u64 = 12
-/// Per-frame amplitude multiplier.
-pub const RIPPLE_DECAY: f64 = 0.72
-/// Rings below this amplitude are culled.
-pub const RIPPLE_MIN_AMP: f64 = 0.10
-/// Below this sampled intensity a cell stays untouched.
-pub const RIPPLE_THRESHOLD: f64 = 0.10
+/// Most blood pieces alive at once; the weakest yields to a stronger newcomer.
+/// Roomy enough that a moving source leaves a smear of overlapping stains
+/// behind it instead of evicting its own trail.
+pub const MAX_RIPPLES: u64 = 32
+/// Per-frame amplitude multiplier of a main splat: the stain lingers.
+pub const SPLAT_DECAY: f64 = 0.9
+/// Per-frame amplitude multiplier of a satellite droplet: quickly absorbed.
+pub const SAT_DECAY: f64 = 0.72
+/// Per-frame amplitude multiplier of a drip: it trickles a long way down.
+pub const DRIP_DECAY: f64 = 0.9
+/// Downward acceleration of a drip (rows per frame, per frame).
+pub const GRAVITY: f64 = 0.09
+/// Terminal drip velocity (rows per frame).
+pub const VY_MAX: f64 = 1.3
+/// Pieces below this amplitude are culled.
+pub const RIPPLE_MIN_AMP: f64 = 0.1
+/// Below this sampled intensity a cell stays untouched. Low enough that
+/// splats grow a faint clotted-maroon fringe instead of a hard cut edge.
+pub const RIPPLE_THRESHOLD: f64 = 0.07
 /// Discrete intensity levels for painting: neighbouring cells sharing a band
 /// share exact colors, so glyph runs coalesce in the byte stream.
 pub const RIPPLE_BANDS: u64 = 24
 /// Spawn amplitude ceiling (velocity-scaled motion can ask for more).
 pub const RIPPLE_MAX_AMP: f64 = 1.5
+/// Terminal cells are about twice as tall as wide: a blob spanning half as
+/// many rows as columns looks round on screen.
+pub const ROW_ASPECT: f64 = 2.0
+/// Drips stretch into vertical streaks instead of round blobs.
+pub const DRIP_ASPECT: f64 = 1.0
+/// Smear axis codes: which axis (or axes) a splat stretches along.
+pub const SMEAR_NONE: u8 = 0
+pub const SMEAR_H: u8 = 1
+pub const SMEAR_V: u8 = 2
+pub const SMEAR_HV: u8 = 3
+/// How far a splat smears along its motion axis: a moving source paints a
+/// streak, not a row of discrete dots.
+pub const SMEAR_STRETCH: f64 = 2.4
+/// Diagonal motion smears half as far on each axis.
+pub const SMEAR_STRETCH_BOTH: f64 = 1.5
 
-/// The ripple field: every live blood ripple plus the cull distance.
+/// Horizontal smear factor for an axis code.
+pub fn smear_x(axis: u8) -> f64 {
+    if axis == SMEAR_H { SMEAR_STRETCH } else { if axis == SMEAR_HV { SMEAR_STRETCH_BOTH } else { 1.0 } }
+}
+
+/// Vertical smear factor for an axis code.
+pub fn smear_y(axis: u8) -> f64 {
+    if axis == SMEAR_V { SMEAR_STRETCH } else { if axis == SMEAR_HV { SMEAR_STRETCH_BOTH } else { 1.0 } }
+}
+
+/// The blood field: every live piece plus the screen height and cull distance.
 pub struct Field {
     pub ripples: Vec<Ripple>,
+    pub rows: f64,
     pub max_dim: f64,
 }
 
 pub fn Field.new(rows: u64, cols: u64) -> Field {
     let diag: f64 = std.f64.hypot(rows.to_f64(), cols.to_f64())
-    Field { ripples: Vec.new(), max_dim: diag * 1.25 }
+    Field { ripples: Vec.new(), rows: rows.to_f64(), max_dim: diag * 1.25 }
 }
 
-/// Spawn a ripple at `(x, y)`. When the field is full the newcomer replaces
-/// the weakest ring only if it is stronger; otherwise it is dropped.
-pub fn Field.spawn(mut f: Field, x: f64, y: f64, amp_in: f64) {
-    let amp: f64 = if amp_in > RIPPLE_MAX_AMP { RIPPLE_MAX_AMP } else { amp_in }
+/// Deterministic noise in [0, 1) from a position seed and a salt: the same
+/// spot always splatters the same way, so blood looks stable instead of
+/// flickering. A small LCG — Blood's f64 has no trigonometry to shape
+/// angular noise with.
+pub fn hash01(seed: u64, salt: u64) -> f64 {
+    let h0: u64 = (seed + salt * 0x9E3779B9) & 0xFFFFFFFF
+    let h1: u64 = (h0 * 1103515245 + 12345) & 0xFFFFFFFF
+    let h2: u64 = (h1 * 1103515245 + 12345) & 0xFFFFFFFF
+    let h3: u64 = (h2 * 1103515245 + 12345) & 0xFFFFFFFF
+    (h3 >> 8).to_f64() / 16777216.0
+}
+
+/// Chance that motion of this speed flings a drip: fast motion spatters,
+/// slow motion mostly just stains.
+pub fn drip_chance(speed: f64) -> f64 {
+    let sc: f64 = if speed > 4.0 { 4.0 } else { if speed < 0.0 { 0.0 } else { speed } }
+    0.18 + 0.09 * sc
+}
+
+/// Spawn blood at `(x, y)` from motion of `amp_in` strength and `speed`
+/// cells/frame, smeared along the motion `axis`. When the field
+/// is full, each piece yields its slot only to a stronger newcomer.
+pub fn Field.spawn(mut f: Field, x: f64, y: f64, amp_in: f64, speed: f64, axis: u8) {
+    let amp: f64 = if amp_in > RIPPLE_MAX_AMP { RIPPLE_MAX_AMP } else { if amp_in < 0.0 { 0.0 } else { amp_in } }
     if amp <= 0.0 {
         return
     }
-    let rp: Ripple = Ripple { x: x, y: y, radius: 0.4, amp: amp, sigma: 0.72 }
-    if f.ripples.len() >= MAX_RIPPLES {
-        let weakest: u64 = 0
-        let wamp: f64 = f.ripples[0].amp
-        let wi: u64 = 1
-        while wi < f.ripples.len() {
-            let cand: f64 = f.ripples[wi].amp
-            if cand < wamp {
-                wamp = cand
-                weakest = wi
+    let seed: u64 = (x * 64.0).to_u64() * 131 + (y * 64.0).to_u64() * 7919
+    let fresh: Vec<Ripple> = Vec.new()
+    // the main splat: a soaking stain that spreads slowly and lingers
+    fresh.push(Ripple { x: x, y: y, amp: amp, sigma: 1.35, growth: 0.05 + 0.05 * amp, decay: SPLAT_DECAY, vy: 0.0, axis: axis })
+    // satellite droplets flicked to the sides: 0-2 of them, breaking the
+    // perfect blob outline into a splatter. Tiny jitter does not fling
+    // droplets — only real motion does. Droplets stay round.
+    let hs: f64 = hash01(seed, 3)
+    let n_sat: u64 = 0
+    if amp >= 0.45 {
+        n_sat = if hs < 0.3 { 0 } else { if hs < 0.8 { 1 } else { 2 } }
+    }
+    let s: u64 = 0
+    while s < n_sat {
+        let dx: f64 = (hash01(seed, 11 + s) - 0.5) * 5.0
+        let dy: f64 = (hash01(seed, 21 + s) - 0.5) * 2.5
+        let samp: f64 = amp * (0.3 + 0.35 * hash01(seed, 31 + s))
+        let ssig: f64 = 0.35 + 0.25 * hash01(seed, 41 + s)
+        fresh.push(Ripple { x: x + dx, y: y + dy, amp: samp, sigma: ssig, growth: 0.015, decay: SAT_DECAY, vy: 0.0, axis: SMEAR_NONE })
+        s += 1
+    }
+    // drips: real motion flings drops that streak downward under gravity
+    if speed >= 1.0 && hash01(seed, 51) < drip_chance(speed) {
+        let sc: f64 = if speed > 4.0 { 4.0 } else { if speed < 0.0 { 0.0 } else { speed } }
+        let vy0: f64 = 0.22 + 0.1 * sc
+        let jx: f64 = (hash01(seed, 53) - 0.5) * 1.6
+        let damp: f64 = amp * (0.35 + 0.25 * hash01(seed, 57))
+        let dsig: f64 = 0.38 + 0.15 * hash01(seed, 59)
+        fresh.push(Ripple { x: x + jx, y: y, amp: damp, sigma: dsig, growth: 0.0, decay: DRIP_DECAY, vy: vy0, axis: SMEAR_NONE })
+    }
+    // insert everything, yielding slots only to the stronger
+    let i: u64 = 0
+    while i < fresh.len() {
+        let rp: Ripple = fresh[i]
+        if f.ripples.len() >= MAX_RIPPLES {
+            let weakest: u64 = 0
+            let wamp: f64 = f.ripples[0].amp
+            let wi: u64 = 1
+            while wi < f.ripples.len() {
+                let cand: f64 = f.ripples[wi].amp
+                if cand < wamp {
+                    wamp = cand
+                    weakest = wi
+                }
+                wi += 1
             }
-            wi += 1
+            if rp.amp > wamp {
+                f.ripples[weakest] = rp
+            }
+        } else {
+            f.ripples.push(rp)
         }
-        if amp > wamp {
-            f.ripples[weakest] = rp
-        }
-    } else {
-        f.ripples.push(rp)
+        i += 1
     }
 }
 
-/// Grow and fade every ring; cull spent ones (swap-remove).
+/// Spread, fade and drip every piece; cull spent ones and drips that have
+/// fallen off the bottom (swap-remove).
 pub fn Field.advance(mut f: Field) {
     let i: u64 = 0
     while i < f.ripples.len() {
         let rp: Ripple = f.ripples[i]
         let grown: Ripple = rp
-        grown.radius += 0.5 + 0.9 * rp.amp
-        grown.amp *= RIPPLE_DECAY
-        grown.sigma = 0.7 + 0.045 * grown.radius
+        grown.sigma += grown.growth
+        grown.amp *= grown.decay
+        if grown.vy != 0.0 {
+            grown.vy += GRAVITY
+            if grown.vy > VY_MAX {
+                grown.vy = VY_MAX
+            }
+            grown.y += grown.vy
+        }
         f.ripples[i] = grown
-        if grown.amp < RIPPLE_MIN_AMP || grown.radius > f.max_dim {
+        let spent: bool = grown.amp < RIPPLE_MIN_AMP
+        let fallen: bool = grown.vy != 0.0 && grown.y > f.rows + 2.0
+        let vast: bool = grown.sigma > f.max_dim
+        if spent || fallen || vast {
             let lasti: u64 = f.ripples.len() - 1
             f.ripples[i] = f.ripples[lasti]
             f.ripples.truncate(lasti)
@@ -96,9 +205,10 @@ pub fn Field.energy(f: Field) -> f64 {
     total
 }
 
-/// Sample the field onto a `rows * cols` intensity grid. Rings are drawn as
-/// gaussian bands around their radius; the vertical axis is compressed so
-/// rings look round on ~2:1 terminal cells.
+/// Sample the field onto a `rows * cols` intensity grid. Every piece is a
+/// filled gaussian blob — dense at the center, fading out, like a soaking
+/// stain — not a ring. The vertical axis is scaled by the piece's aspect so
+/// splats look round and drips look streaky on ~2:1 terminal cells.
 pub fn Field.intensity(f: Field, rows: u64, cols: u64) -> Vec<f64> {
     let n: u64 = rows * cols
     let grid: Vec<f64> = Vec.with_capacity(n)
@@ -108,33 +218,37 @@ pub fn Field.intensity(f: Field, rows: u64, cols: u64) -> Vec<f64> {
     let k: u64 = 0
     while k < f.ripples.len() {
         let rp: Ripple = f.ripples[k]
-        let reach: f64 = rp.radius + 2.5 * rp.sigma
-        let y1_raw: f64 = rp.y + reach
-        let x1_raw: f64 = rp.x + reach
+        let aspect: f64 = if rp.vy != 0.0 { DRIP_ASPECT } else { ROW_ASPECT }
+        let reach: f64 = 3.0 * rp.sigma
+        let rx: f64 = reach * smear_x(rp.axis)
+        let ry: f64 = reach * smear_y(rp.axis) / aspect
+        let y1_raw: f64 = rp.y + ry
+        let x1_raw: f64 = rp.x + rx
         if y1_raw < 0.0 || x1_raw < 0.0 {
             k += 1
             continue
         }
         let ytop: f64 = rows.to_f64() - 1.0
         let xtop: f64 = cols.to_f64() - 1.0
-        let y0f: f64 = if rp.y - reach < 0.0 { 0.0 } else { rp.y - reach }
+        let y0f: f64 = if rp.y - ry < 0.0 { 0.0 } else { rp.y - ry }
         let y1f: f64 = if y1_raw > ytop { ytop } else { y1_raw }
-        let x0f: f64 = if rp.x - reach < 0.0 { 0.0 } else { rp.x - reach }
+        let x0f: f64 = if rp.x - rx < 0.0 { 0.0 } else { rp.x - rx }
         let x1f: f64 = if x1_raw > xtop { xtop } else { x1_raw }
         let y0: u64 = y0f.to_u64()
         let y1: u64 = y1f.to_u64()
         let x0: u64 = x0f.to_u64()
         let x1: u64 = x1f.to_u64()
         let inv2s2: f64 = 1.0 / (2.0 * rp.sigma * rp.sigma)
+        let invsx: f64 = 1.0 / smear_x(rp.axis)
+        let invsy: f64 = aspect / smear_y(rp.axis)
         let yi: u64 = y0
         while yi <= y1 {
-            let dy: f64 = (yi.to_f64() + 0.5 - rp.y) * 0.55
+            let dy: f64 = (yi.to_f64() + 0.5 - rp.y) * invsy
             let xi: u64 = x0
             while xi <= x1 {
-                let dx: f64 = xi.to_f64() + 0.5 - rp.x
-                let d: f64 = std.f64.sqrt(dx * dx + dy * dy)
-                let ring: f64 = d - rp.radius
-                let w: f64 = std.f64.exp(-(ring * ring) * inv2s2)
+                let dx: f64 = (xi.to_f64() + 0.5 - rp.x) * invsx
+                let d2: f64 = dx * dx + dy * dy
+                let w: f64 = std.f64.exp(-d2 * inv2s2)
                 grid[yi * cols + xi] += rp.amp * w
                 xi += 1
             }
@@ -157,13 +271,14 @@ pub fn snap_intensity(t: f64, bands: u64) -> f64 {
     (cb.to_f64() + 0.5) / bands.to_f64()
 }
 
-/// Map an intensity (0..1+, clamped) onto a packed `0xRRGGBB` blood red:
-/// dark maroon through blood red to a hot bright red.
+/// Map an intensity (0..1+, clamped) onto a packed `0xRRGGBB` blood color:
+/// near-black clotted maroon through dark arterial red to a rich deep
+/// blood red — never orange, never a bright glowing vermilion.
 pub fn ripple_packed(inten: f64) -> u32 {
     let t: f64 = if inten > 1.0 { 1.0 } else { if inten < 0.0 { 0.0 } else { inten } }
     let tt: f64 = t * t
-    let rr: u32 = (26.0 + 229.0 * t).to_u32()
-    let gg: u32 = (4.0 + 30.0 * tt).to_u32()
-    let bb: u32 = (2.0 + 20.0 * tt * t).to_u32()
+    let rr: u32 = (30.0 + 150.0 * t).to_u32()
+    let gg: u32 = (2.0 + 12.0 * tt).to_u32()
+    let bb: u32 = (1.0 + 8.0 * tt * t).to_u32()
     (rr << 16) | (gg << 8) | bb
 }

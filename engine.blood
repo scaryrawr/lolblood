@@ -1,8 +1,8 @@
 namespace lolblood
 
-/// The lolblood pipeline: a VT emulator fed from the piped stream, a ripple
-/// field driven by frame-over-frame motion, and a diff renderer that keeps the
-/// original glyphs, colors and modes intact while painting blood ripples over
+/// The lolblood pipeline: a VT emulator fed from the piped stream, a blood
+/// field driven by frame-over-frame motion, and a diff renderer that keeps
+/// the original glyphs, colors and modes intact while painting blood over
 /// the frame (whitespace outright, content cells as a background tint).
 pub struct Engine {
     pub term: vt.Terminal,
@@ -39,7 +39,7 @@ pub fn Engine.new(rows: u64, cols: u64) -> Engine {
 /// Bytes are fed one at a time so DEC synchronized-update markers
 /// (`?2026h`/`?2026l`) give exact frame boundaries (this is how `sl` paints).
 /// Sources without markers (this is how `cmatrix` paints) flush once per
-/// chunk. A frame is only rendered when the grid changed, ripples are still
+/// chunk. A frame is only rendered when the grid changed, blood is still
 /// alive, or terminal modes moved.
 pub fn Engine.ingest(mut e: Engine, data: [u8]) {
     let one: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -67,8 +67,8 @@ pub fn Engine.ingest(mut e: Engine, data: [u8]) {
     }
 }
 
-/// One pipeline frame: sample, detect motion, spawn velocity-scaled ripples,
-/// advance the field, render the diff.
+/// One pipeline frame: sample, detect motion, splatter velocity-scaled blood
+/// at the moving clusters, advance the field, render the diff.
 pub fn Engine.process_frame(mut e: Engine) {
     let cur: Vec<CellSample> = sample_frame(e.term, e.rows, e.cols)
     let motion: Motion = detect_motion(cur, e.prev, e.rows, e.cols)
@@ -76,7 +76,7 @@ pub fn Engine.process_frame(mut e: Engine) {
     let k: u64 = 0
     while k < clusters.len() {
         let cl: Cluster = clusters[k]
-        e.field.spawn(cl.x, cl.y, cluster_amp(cl))
+        e.field.spawn(cl.x, cl.y, cluster_amp(cl), cl.speed, cl.axis)
         k += 1
     }
     e.field.advance()

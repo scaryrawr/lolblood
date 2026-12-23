@@ -1,7 +1,7 @@
 # lolblood
 
 lolcat for motion: pipe any terminal tool through `lolblood` and watch
-blood-red ripples spread over whatever moves.
+blood pool, smear and drip over whatever moves.
 
 ```sh
 sl | lolblood
@@ -10,12 +10,14 @@ cmatrix | lolblood
 
 The source tool's glyphs, foreground colors, attributes and cursor modes pass
 through exactly — only backgrounds are touched. Every frame `lolblood` watches
-the piped stream for motion, measures how fast things move, and spawns
-expanding gaussian rings of dark maroon → blood red → hot red. Rings paint
-whitespace outright and tint content cells underneath (blended when the cell
-carries its own background), so text stays readable while ripples sweep over
-it. Fast motion (the train, a falling matrix column) makes stronger, faster
-ripples; still output stays quiet.
+the piped stream for motion, measures how fast things move, and splatters
+blood at it: soaking stains that spread and linger, satellite droplets
+flicked to the sides, smears stretched along the direction of motion, and
+drips that fall under gravity. Blood paints whitespace outright and tints
+content cells underneath (blended when the cell carries its own background),
+so text stays readable while the stain sweeps over it. Fast motion (a passing
+train, a falling matrix column) splatters stronger blood; still output stays
+quiet.
 
 ## How it works
 
@@ -26,14 +28,17 @@ ripples; still output stays quiet.
    once per read chunk.
 3. **Motion detection** — frames are diffed cell-by-cell; per-row and per-column
    best-shift matching (±4 cells) yields the local velocity, and 8-connected
-   change clusters become ripple spawn sites.
-4. **Ripple field** — up to 12 rings grow, fade and cull per frame; amplitude
-   scales with cluster size and velocity. The vertical axis is compressed so
-   rings look round on 2:1 terminal cells.
+   change clusters become splatter sites.
+4. **Blood field** — up to 32 pieces live at once: main stains soak and linger,
+   satellite droplets are quickly absorbed, drips accelerate downward and are
+   culled off-screen. Splats smear along the axis that actually moved, so a
+   moving source paints a streak instead of a row of dots; the vertical axis is
+   scaled so stains look round on 2:1 terminal cells.
 5. **Diff rendering** — each frame is emitted as a minimal cursor-addressed
    diff wrapped in sync markers. Intensities snap to discrete bands so runs
-   coalesce; ripple backgrounds paint whitespace outright and tint content
-   cells, verified frame-by-frame against a reference VT replay.
+   coalesce; a deep crimson ramp (clotted maroon → blood red) paints
+   whitespace outright and tints content cells, verified frame-by-frame
+   against a reference VT replay.
 
 ## Build & run
 
@@ -48,7 +53,7 @@ Geometry: the terminal size of stdout (ioctl), falling back to `$COLUMNS` /
 ## Limitations (v1)
 
 - No terminal-resize handling: the grid is fixed at startup.
-- ASCII-centric: wide/CJK glyphs pass through as cells but ripple shaping
+- ASCII-centric: wide/CJK glyphs pass through as cells but blood shaping
   assumes single-width glyphs.
 - SGR attribute pass-through covers bold, dim, italic, underline, blink,
   reverse, strike and 24-bit/indexed colors; exotic modes (e.g. font selection)
@@ -58,5 +63,5 @@ Geometry: the terminal size of stdout (ioctl), falling back to `$COLUMNS` /
 ## Tests
 
 ```sh
-blood test   # 31 tests: field, motion, render, engine + replay invariants
+blood test   # 36 tests: field, motion, render, engine + replay invariants
 ```

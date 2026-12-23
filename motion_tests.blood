@@ -95,10 +95,10 @@ test "clusters group adjacent changes and rank by size" {
 test "cluster cap keeps the biggest clusters" {
     let width: u64 = 60
     let changed: Vec<bool> = Vec.new()
-    // four isolated single cells, spaced far apart (no 8-connectivity)
+    // two isolated single cells, spaced far apart (no 8-connectivity)
     let i: u64 = 0
     while i < width {
-        let hot: bool = i == 5 || i == 11 || i == 17 || i == 23
+        let hot: bool = i == 5 || i == 11
         changed.push(hot)
         i += 1
     }
@@ -116,7 +116,7 @@ test "cluster cap keeps the biggest clusters" {
     }
     let m: Motion = Motion { changed: changed, any: true, row_vel: rv, col_vel: cv }
     let cs: Vec<Cluster> = find_clusters(m, 1, width)
-    assert cs.len() == 4
+    assert cs.len() == 2
     // cap trims to MAX_CLUSTERS_PER_FRAME even with more candidates
     let m2_changed: Vec<bool> = Vec.new()
     let k: u64 = 0
@@ -140,10 +140,47 @@ test "cluster cap keeps the biggest clusters" {
 }
 
 test "cluster amplitude scales with size and speed" {
-    let slow: Cluster = Cluster { x: 5.0, y: 5.0, size: 4, speed: 0.0 }
-    let fast: Cluster = Cluster { x: 5.0, y: 5.0, size: 4, speed: 2.0 }
-    let big: Cluster = Cluster { x: 5.0, y: 5.0, size: 400, speed: 0.0 }
+    let slow: Cluster = Cluster { x: 5.0, y: 5.0, size: 4, speed: 0.0, axis: SMEAR_NONE }
+    let fast: Cluster = Cluster { x: 5.0, y: 5.0, size: 4, speed: 2.0, axis: SMEAR_NONE }
+    let big: Cluster = Cluster { x: 5.0, y: 5.0, size: 400, speed: 0.0, axis: SMEAR_NONE }
     assert cluster_amp(fast) > cluster_amp(slow)
     assert cluster_amp(big) > cluster_amp(slow)
     assert cluster_amp(big) <= RIPPLE_MAX_AMP
+}
+
+test "clusters smear along the axis that moved" {
+    // horizontal shift: row velocity explains the change
+    let prev: Vec<CellSample> = blank_samples(1, 12)
+    let i: u64 = 3
+    while i <= 10 {
+        prev[i].cp = 84
+        i += 1
+    }
+    let cur: Vec<CellSample> = blank_samples(1, 12)
+    let j: u64 = 2
+    while j <= 9 {
+        cur[j].cp = 84
+        j += 1
+    }
+    let m: Motion = detect_motion(cur, prev, 1, 12)
+    let cs: Vec<Cluster> = find_clusters(m, 1, 12)
+    // the shift changes two isolated edge cells: two clusters, both smeared
+    assert cs.len() == 2
+    assert cs[0].axis == SMEAR_H
+    assert cs[1].axis == SMEAR_H
+    // vertical shift: column velocity explains it instead (three columns so
+    // the changed cells stay in one column, not a diagonal pair)
+    let prev_v: Vec<CellSample> = blank_samples(6, 3)
+    prev_v[0].cp = 64
+    prev_v[3].cp = 64
+    prev_v[6].cp = 64
+    let cur_v: Vec<CellSample> = blank_samples(6, 3)
+    cur_v[3].cp = 64
+    cur_v[6].cp = 64
+    cur_v[9].cp = 64
+    let m_v: Motion = detect_motion(cur_v, prev_v, 6, 3)
+    let cs_v: Vec<Cluster> = find_clusters(m_v, 6, 3)
+    assert cs_v.len() == 2
+    assert cs_v[0].axis == SMEAR_V
+    assert cs_v[1].axis == SMEAR_V
 }

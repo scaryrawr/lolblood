@@ -1,44 +1,52 @@
 namespace lolblood
 
+/// Build one lone splat by hand: deterministic geometry, no satellite or
+/// drip noise from the spawn hashing.
+priv fn lone_field(x: f64, y: f64, amp: f64, sigma: f64) -> Field {
+    let f: Field = Field.new(24, 80)
+    f.ripples.push(Ripple { x: x, y: y, amp: amp, sigma: sigma, growth: 0.0, decay: SPLAT_DECAY, vy: 0.0, axis: SMEAR_NONE })
+    f
+}
+
 test "spawn clamps amplitude and rejects non-positive" {
     let f: Field = Field.new(24, 80)
-    f.spawn(10.0, 5.0, 9.0)
-    assert f.ripples.len() == 1
+    f.spawn(10.0, 5.0, 9.0, 0.0, SMEAR_NONE)
+    // the main splat goes in first, clamped to the ceiling
+    assert f.ripples.len() >= 1
     assert f.ripples[0].amp == RIPPLE_MAX_AMP
-    f.spawn(1.0, 1.0, 0.0)
-    assert f.ripples.len() == 1
-    f.spawn(1.0, 1.0, -2.0)
-    assert f.ripples.len() == 1
+    let n: u64 = f.ripples.len()
+    f.spawn(1.0, 1.0, 0.0, 0.0, SMEAR_NONE)
+    assert f.ripples.len() == n
+    f.spawn(1.0, 1.0, -2.0, 0.0, SMEAR_NONE)
+    assert f.ripples.len() == n
 }
 
-test "spawn cap replaces only with something stronger" {
+test "spawn cap yields slots only to stronger blood" {
     let f: Field = Field.new(24, 80)
-    let cap: u64 = MAX_RIPPLES
     let i: u64 = 0
-    while i < cap {
-        f.spawn(i.to_f64(), 1.0, 1.0)
+    while i < MAX_RIPPLES {
+        f.ripples.push(Ripple { x: i.to_f64(), y: 1.0, amp: 1.0, sigma: 1.0, growth: 0.02, decay: SPLAT_DECAY, vy: 0.0, axis: SMEAR_NONE })
         i += 1
     }
-    assert f.ripples.len() == cap
-    // weaker newcomer is dropped
-    f.spawn(0.0, 0.0, 0.5)
-    assert f.ripples.len() == cap
-    assert f.ripples[0].amp == 1.0
-    // stronger newcomer replaces the weakest slot
-    f.spawn(0.0, 0.0, 2.0)
-    assert f.ripples.len() == cap
+    // a weaker newcomer is dropped: every slot holds amp 1.0, and its
+    // satellites/drips are weaker still
+    f.spawn(0.0, 0.0, 0.5, 0.0, SMEAR_NONE)
+    assert f.ripples.len() == MAX_RIPPLES
+    // a stronger newcomer replaces the weakest slot with its main splat
+    f.spawn(0.0, 0.0, 2.0, 0.0, SMEAR_NONE)
+    assert f.ripples.len() == MAX_RIPPLES
     assert f.ripples[0].amp == RIPPLE_MAX_AMP
 }
 
-test "advance decays, grows and culls" {
+test "advance spreads, fades and culls spent blood" {
     let f: Field = Field.new(24, 80)
-    f.spawn(10.0, 5.0, 1.0)
+    f.spawn(10.0, 5.0, 1.0, 0.0, SMEAR_NONE)
     let amp0: f64 = f.ripples[0].amp
-    let rad0: f64 = f.ripples[0].radius
+    let sig0: f64 = f.ripples[0].sigma
     f.advance()
-    assert f.ripples.len() == 1
+    assert f.ripples.len() >= 1
     assert f.ripples[0].amp < amp0
-    assert f.ripples[0].radius > rad0
+    assert f.ripples[0].sigma > sig0
     let i: u64 = 0
     while i < 200 {
         f.advance()
@@ -47,25 +55,79 @@ test "advance decays, grows and culls" {
     assert f.ripples.len() == 0
 }
 
-test "intensity peaks at the ring radius" {
-    let f: Field = Field.new(24, 80)
-    f.spawn(40.0, 12.0, 1.0)
-    f.advance()
-    let rp: Ripple = f.ripples[0]
+test "intensity peaks at the splat center and fades outward" {
+    // lone splat at cell-center (40.5, 12.0): filled gaussian, dense middle
+    let f: Field = lone_field(40.5, 12.0, 1.0, 1.0)
     let g: Vec<f64> = f.intensity(24, 80)
     let center: f64 = g[12 * 80 + 40]
-    let ring_col: u64 = 40 + rp.radius.to_u64()
-    let ring_cell: f64 = g[12 * 80 + ring_col]
+    let near: f64 = g[12 * 80 + 43]
     let far: f64 = g[2 * 80 + 5]
-    assert ring_cell > center
-    assert far < center
+    assert center > near
+    assert near > far
+    assert far < 0.001
+}
+
+test "splats span about twice as many columns as rows" {
+    // on ~2:1 terminal cells a round-looking blob must cover ~2x the columns
+    // of rows; the aspect scaling in intensity() provides exactly that
+    let f: Field = lone_field(40.5, 12.0, 1.0, 2.0)
+    let g: Vec<f64> = f.intensity(24, 80)
+    let row_hit: u64 = 0
+    let xi: u64 = 0
+    while xi < 80 {
+        if g[12 * 80 + xi] > RIPPLE_THRESHOLD {
+            row_hit += 1
+        }
+        xi += 1
+    }
+    let col_hit: u64 = 0
+    let yi: u64 = 0
+    while yi < 24 {
+        if g[yi * 80 + 40] > RIPPLE_THRESHOLD {
+            col_hit += 1
+        }
+        yi += 1
+    }
+    assert row_hit >= 6
+    assert col_hit >= 3
+    assert row_hit > col_hit
+}
+
+test "spawned splat is visible at its spawn site" {
+    let f: Field = Field.new(24, 80)
+    f.spawn(40.5, 12.0, 1.0, 0.0, SMEAR_NONE)
+    let g: Vec<f64> = f.intensity(24, 80)
+    assert g[12 * 80 + 40] > RIPPLE_THRESHOLD
+}
+
+test "drips accelerate downward and are culled off-screen" {
+    let f: Field = Field.new(6, 20)
+    f.ripples.push(Ripple { x: 5.0, y: 1.0, amp: 1.0, sigma: 0.5, growth: 0.0, decay: DRIP_DECAY, vy: 0.3, axis: SMEAR_NONE })
+    f.advance()
+    assert f.ripples.len() == 1
+    assert f.ripples[0].y > 1.0
+    assert f.ripples[0].vy > 0.3
+    let i: u64 = 0
+    while i < 100 {
+        f.advance()
+        i += 1
+    }
+    // it fell off the 6-row screen long before its amplitude ran out
+    assert f.ripples.len() == 0
+}
+
+test "faster motion splatters more drips" {
+    assert drip_chance(0.0) < drip_chance(2.0)
+    assert drip_chance(2.0) < drip_chance(4.0)
+    assert drip_chance(100.0) == drip_chance(4.0)
+    assert drip_chance(-1.0) == drip_chance(0.0)
 }
 
 test "energy sums amplitudes" {
     let f: Field = Field.new(24, 80)
     assert f.energy() == 0.0
-    f.spawn(1.0, 1.0, 0.5)
-    f.spawn(2.0, 2.0, 0.25)
+    f.ripples.push(Ripple { x: 1.0, y: 1.0, amp: 0.5, sigma: 1.0, growth: 0.02, decay: SPLAT_DECAY, vy: 0.0, axis: SMEAR_NONE })
+    f.ripples.push(Ripple { x: 2.0, y: 2.0, amp: 0.25, sigma: 1.0, growth: 0.02, decay: SPLAT_DECAY, vy: 0.0, axis: SMEAR_NONE })
     assert f.energy() == 0.75
 }
 
@@ -75,8 +137,9 @@ test "red ramp is monotonic blood red" {
     let hi: u32 = ripple_packed(1.0)
     assert lo < mid
     assert mid < hi
-    assert ((hi >> 16) & 0xFF) == 255
-    assert hi == 0xFF2216
+    // deep blood red at full strength — dark, saturated, never orange
+    assert ((hi >> 16) & 0xFF) == 180
+    assert hi == 0xB40E09
     assert ripple_packed(2.0) == hi
     assert ripple_packed(-1.0) == lo
 }

@@ -141,20 +141,24 @@ pub fn detect_motion(cur: [CellSample], prev: [CellSample], rows: u64, cols: u64
     Motion { changed: changed, any: any, row_vel: row_vel, col_vel: col_vel }
 }
 
-/// A blob of changed cells: ripple spawn site with its local motion speed.
+/// A blob of changed cells: splatter site with its local motion speed and
+/// the smear `axis` code along which its blood stretches.
 @derive(Copy)
 pub struct Cluster {
     pub x: f64,
     pub y: f64,
     pub size: u64,
     pub speed: f64,
+    pub axis: u8,
 }
 
-/// Cap on ripples spawned per frame (biggest clusters win).
-pub const MAX_CLUSTERS_PER_FRAME: u64 = 5
+/// Cap on splatter sites spawned per frame (biggest clusters win). Kept low
+/// so the field does not evict its own trail: a moving source must outlive
+/// enough frames for its stains to overlap into a smear.
+pub const MAX_CLUSTERS_PER_FRAME: u64 = 3
 
 /// Ripple amplitude from cluster size and local velocity: fast motion
-/// (the train, a falling matrix column) makes stronger, faster ripples;
+/// (the train, a falling matrix column) splatters stronger blood;
 /// single-cell jitter stays a faint whisper.
 pub fn cluster_amp(cl: Cluster) -> f64 {
     let amp: f64 = 0.18 + cl.size.to_f64() / 220.0 + cl.speed * 0.20
@@ -168,6 +172,33 @@ pub fn cluster_amp(cl: Cluster) -> f64 {
 /// Group changed cells into 8-connected clusters, biggest first (capped).
 pub fn find_clusters(motion: Motion, rows: u64, cols: u64) -> Vec<Cluster> {
     let n: u64 = rows * cols
+    // a line's velocity is only trusted when at least two cells changed on
+    // it: a lone vanishing glyph explains any shift vacuously (blank source
+    // matches blank) and would invent cross-axis motion for the smear axis
+    let row_conf: Vec<bool> = Vec.with_capacity(rows)
+    for r in 0..rows {
+        let cc: u64 = 0
+        let k: u64 = 0
+        while k < cols {
+            if motion.changed[r * cols + k] {
+                cc += 1
+            }
+            k += 1
+        }
+        row_conf.push(cc >= 2)
+    }
+    let col_conf: Vec<bool> = Vec.with_capacity(cols)
+    for c in 0..cols {
+        let cc: u64 = 0
+        let r: u64 = 0
+        while r < rows {
+            if motion.changed[r * cols + c] {
+                cc += 1
+            }
+            r += 1
+        }
+        col_conf.push(cc >= 2)
+    }
     let visited: Vec<bool> = Vec.with_capacity(n)
     for _v in 0..n {
         visited.push(false)
@@ -217,17 +248,26 @@ pub fn find_clusters(motion: Motion, rows: u64, cols: u64) -> Vec<Cluster> {
             let ci: u64 = (sum_x * inv).to_u64()
             // defensive: synthetic motions may carry shorter velocity vectors
             let rv: i64 = 0
-            if ri < motion.row_vel.len() {
+            if ri < motion.row_vel.len() && ri < rows && row_conf[ri] {
                 rv = motion.row_vel[ri]
             }
             let cv: i64 = 0
-            if ci < motion.col_vel.len() {
+            if ci < motion.col_vel.len() && ci < cols && col_conf[ci] {
                 cv = motion.col_vel[ci]
             }
             let speed: f64 = std.f64.abs(rv.to_f64())
             let cv_abs: f64 = std.f64.abs(cv.to_f64())
             let final_speed: f64 = if cv_abs > speed { cv_abs } else { speed }
-            clusters.push(Cluster { x: cx, y: cy, size: size, speed: final_speed })
+            // smear the splat along the axis that actually moved: a passing
+            // train paints a horizontal streak, a falling column a vertical
+            // one; diagonal motion smears half as far on each axis
+            let axis: u8 = SMEAR_NONE
+            if speed > 0.0 {
+                axis = if cv_abs > 0.0 { SMEAR_HV } else { SMEAR_H }
+            } else if cv_abs > 0.0 {
+                axis = SMEAR_V
+            }
+            clusters.push(Cluster { x: cx, y: cy, size: size, speed: final_speed, axis: axis })
         }
         i += 1
     }
