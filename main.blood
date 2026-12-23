@@ -17,6 +17,11 @@ options:
   --fps N      frames per second (5-120, default 30)
   --speed N    bulk text scrolls at about N lines per second (default 90) and
                speeds up while a backlog lasts
+  --thickness N
+               liquid thickness multiplier (0.25-4, default 1)
+  --splashiness N
+               glyph/resize splash strength multiplier (0-4, default 1)
+  --drips N    ambient rain/drip rate multiplier (0-4, default 1; 0 is off)
   --no-pace    do not slow bulk text down
   --flat       one color per cell instead of two half-block pixels
   -h, --help   this text
@@ -75,6 +80,13 @@ priv fn number_arg(args: [str], at: u64) -> u64 {
     std.num.parse_u64(args[at]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
 }
 
+priv fn float_arg(args: [str], at: u64) -> f64 {
+    if at >= args.len() {
+        return -1.0
+    }
+    std.num.parse_f64(args[at]) catch { std.Malformed { .. } => -1.0 }
+}
+
 pub fn parse_args(args: [str]) -> Cli {
     let cli: Cli = Cli { opts: Options.default(), help: false, version: false, error: "" }
     let i: u64 = 0
@@ -103,6 +115,30 @@ pub fn parse_args(args: [str]) -> Cli {
                 cli.error = "--speed needs a number of lines per second (1-100000)"
             } else {
                 cli.opts.speed = n
+            }
+        } else if a == "--thickness" {
+            i += 1
+            let n: f64 = float_arg(args, i)
+            if !std.f64.is_finite(n) || n < MIN_THICKNESS || n > MAX_THICKNESS {
+                cli.error = "--thickness needs a number from 0.25 to 4"
+            } else {
+                cli.opts.thickness = n
+            }
+        } else if a == "--splashiness" {
+            i += 1
+            let n: f64 = float_arg(args, i)
+            if !std.f64.is_finite(n) || n < MIN_SPLASHINESS || n > MAX_SPLASHINESS {
+                cli.error = "--splashiness needs a number from 0 to 4"
+            } else {
+                cli.opts.splashiness = n
+            }
+        } else if a == "--drips" {
+            i += 1
+            let n: f64 = float_arg(args, i)
+            if !std.f64.is_finite(n) || n < MIN_DRIPS || n > MAX_DRIPS {
+                cli.error = "--drips needs a number from 0 to 4"
+            } else {
+                cli.opts.drips = n
             }
         } else {
             cli.error = "unknown option: $a"

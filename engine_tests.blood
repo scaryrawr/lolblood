@@ -175,6 +175,18 @@ test "text that fits a screen is shown at once, and --no-pace shows everything a
     assert f.pending.len() == 0
 }
 
+test "engine carries liquid tuning through resize" {
+    let o: Options = Options { thickness: 2.0, splashiness: 0.0, drips: 2.5, ..Options.default() }
+    let e: Engine = Engine.new(6, 20, o)
+    assert e.liquid.thickness == 2.0
+    assert e.liquid.splashiness == 0.0
+    assert e.liquid.drips == 2.5
+    e.resize(8, 30)
+    assert e.liquid.thickness == 2.0
+    assert e.liquid.splashiness == 0.0
+    assert e.liquid.drips == 2.5
+}
+
 test "lines piped without carriage returns still start at the left edge" {
     let e: Engine = Engine.new(6, 20, Options.default())
     e.push(bytes_of("one\ntwo\nthree\n"))

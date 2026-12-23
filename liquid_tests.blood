@@ -41,6 +41,85 @@ pub fn Liquid.energy(l: Liquid) -> f64 {
     sum / (l.w * l.h).to_f64()
 }
 
+test "liquid tuning is bounded and non-finite values use defaults" {
+    let clamped: Liquid = Liquid.with_tuning(3, 5, -10.0, 99.0, -10.0)
+    assert clamped.thickness == MIN_THICKNESS
+    assert clamped.splashiness == MAX_SPLASHINESS
+    assert clamped.drips == MIN_DRIPS
+    let high: Liquid = Liquid.with_tuning(3, 5, 1.0, 1.0, 99.0)
+    assert high.drips == MAX_DRIPS
+    let fallback: Liquid = Liquid.with_tuning(3, 5, std.f64.NAN, std.f64.INFINITY, std.f64.NAN)
+    assert fallback.thickness == DEFAULT_THICKNESS
+    assert fallback.splashiness == DEFAULT_SPLASHINESS
+    assert fallback.drips == DEFAULT_DRIPS
+}
+
+test "splashiness scales glyph and resize impulses" {
+    let calm: Liquid = Liquid.with_tuning(5, 9, 1.0, 0.0, 0.0)
+    calm.agitate(delta_at(5, 9, 2, 4, 1.0), 5, 9)
+    calm.ambient()
+    assert calm.energy() == 0.0
+    let resized_calm: Liquid = calm.resized(6, 12)
+    assert resized_calm.energy() == 0.0
+    let gentle: Liquid = Liquid.with_settings(5, 9, 1.0, 0.5)
+    let splashy: Liquid = Liquid.with_settings(5, 9, 1.0, 2.0)
+    gentle.agitate(delta_at(5, 9, 2, 4, 1.0), 5, 9)
+    splashy.agitate(delta_at(5, 9, 2, 4, 1.0), 5, 9)
+    assert gentle.vel[gentle.at(4, 4)] > 0.0
+    assert splashy.vel[splashy.at(4, 4)] > gentle.vel[gentle.at(4, 4)] * 2.0
+    let resized: Liquid = splashy.resized(6, 12)
+    assert resized.thickness == splashy.thickness
+    assert resized.splashiness == splashy.splashiness
+    assert resized.drips == splashy.drips
+}
+
+test "drips control ambient rate independently of splashiness" {
+    let off: Liquid = Liquid.with_tuning(5, 9, 1.0, 0.0, 0.0)
+    off.ambient()
+    assert off.energy() == 0.0
+    let half: Liquid = Liquid.with_tuning(5, 9, 1.0, 0.0, 0.5)
+    half.ambient()
+    assert half.energy() == 0.0
+    half.ambient()
+    assert half.energy() > 0.0
+    let slow: Liquid = Liquid.with_tuning(5, 9, 1.0, 0.0, 0.5)
+    slow.tick = 40
+    slow.next_drip = 40
+    slow.ambient()
+    let fast: Liquid = Liquid.with_tuning(5, 9, 1.0, 0.0, 2.0)
+    fast.tick = 40
+    fast.next_drip = 40
+    fast.ambient()
+    assert slow.energy() > 0.0
+    assert fast.energy() > 0.0
+    assert fast.next_drip - fast.tick < slow.next_drip - slow.tick
+    let resized: Liquid = fast.resized(6, 12)
+    assert resized.drips == fast.drips
+    assert resized.rain_acc == fast.rain_acc
+}
+
+test "thickness changes damping and extreme pools stay finite" {
+    let thin: Liquid = Liquid.with_settings(8, 16, MIN_THICKNESS, 1.0)
+    let thick: Liquid = Liquid.with_settings(8, 16, MAX_THICKNESS, 1.0)
+    thin.splash(8.0, 8.0, 0.05, 2.0)
+    thick.splash(8.0, 8.0, 0.05, 2.0)
+    for _t in 0..40 {
+        thin.step()
+        thick.step()
+    }
+    assert std.f64.is_finite(thin.energy())
+    assert std.f64.is_finite(thick.energy())
+    assert thick.energy() < thin.energy()
+    for _t in 0..200 {
+        thin.agitate(delta_at(8, 16, 4, 8, 1.0), 8, 16)
+        thick.agitate(delta_at(8, 16, 4, 8, 1.0), 8, 16)
+        thin.step()
+        thick.step()
+    }
+    assert std.f64.is_finite(thin.energy())
+    assert std.f64.is_finite(thick.energy())
+}
+
 test "a splash rings out symmetrically, conserves volume, and then dies away" {
     let l: Liquid = Liquid.new(10, 20)
     l.splash(10.0, 10.0, 0.05, 2.0)

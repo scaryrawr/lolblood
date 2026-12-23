@@ -27,10 +27,13 @@ pub struct Options {
     pub pace: bool,
     pub speed: u64,
     pub threshold: u32,
+    pub thickness: f64 = DEFAULT_THICKNESS,
+    pub splashiness: f64 = DEFAULT_SPLASHINESS,
+    pub drips: f64 = DEFAULT_DRIPS,
 }
 
 pub fn Options.default() -> Options {
-    Options { fps: 30, flat: false, pace: true, speed: 90, threshold: 3 }
+    Options { fps: 30, flat: false, pace: true, speed: 90, threshold: 3, thickness: DEFAULT_THICKNESS, splashiness: DEFAULT_SPLASHINESS, drips: DEFAULT_DRIPS }
 }
 
 /// The lolblood pipeline.
@@ -79,12 +82,19 @@ pub fn Engine.new(rows: u64, cols: u64, opts: Options) -> Engine {
     // A pipe never sees the tty's `\n` -> `\r\n` translation, but whatever is
     // piped in was written expecting it: newline mode puts it back.
     term.feed(std.bytes.of_str(NEWLINE_MODE).view_of())
+    let liquid: Liquid = if opts.thickness == DEFAULT_THICKNESS && opts.splashiness == DEFAULT_SPLASHINESS && opts.drips == DEFAULT_DRIPS {
+        Liquid.new(rows, cols)
+    } else if opts.drips == DEFAULT_DRIPS {
+        Liquid.with_settings(rows, cols, opts.thickness, opts.splashiness)
+    } else {
+        Liquid.with_tuning(rows, cols, opts.thickness, opts.splashiness, opts.drips)
+    }
     Engine {
         rows: rows,
         cols: cols,
         opts: opts,
         term: term,
-        liquid: Liquid.new(rows, cols),
+        liquid: liquid,
         rend: Renderer.new(rows, cols, opts.flat, opts.threshold),
         cur: blank_samples(rows, cols),
         graphemes: Map.new(),

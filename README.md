@@ -40,6 +40,11 @@ COMMAND | lolblood [options]
   --fps N      frames per second, 5-120 (default 30)
   --speed N    bulk text scrolls at about N lines per second (default 90) and
                speeds up while a backlog lasts
+  --thickness N
+               liquid thickness multiplier (0.25-4, default 1)
+  --splashiness N
+               glyph/resize splash strength multiplier (0-4, default 1)
+  --drips N    ambient rain/drip rate multiplier (0-4, default 1; 0 is off)
   --no-pace    do not slow bulk text down
   --flat       one color per cell instead of two half-block pixels
   -h, --help
@@ -61,6 +66,12 @@ COMMAND | lolblood [options]
 - **Resizing** the window sloshes the pool: each edge that moves shoves the
   liquid beside it, a wave rolls across and bounces back, and the program's
   screen is redrawn at the new size.
+- **Tune the pool** with `--thickness`, `--splashiness`, and `--drips`. All default
+  to `1`. Higher thickness increases viscosity and damping; higher splashiness
+  strengthens glyph and resize impulses. `--drips` controls how often faint rain
+  and visible drips arrive: `0` disables them, and higher values make them more
+  frequent. Use `--splashiness 0 --drips 0` for a still pool; existing waves still
+  settle naturally.
 - **Ctrl+C** (or Ctrl+\\) gives the terminal back immediately and drops the
   rest of the stream.
 - When stdout is not a terminal the stream is copied through untouched, so
