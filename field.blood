@@ -1,0 +1,154 @@
+namespace lolblood
+
+/// One blood ripple: an expanding ring centered at `(x, y)` (cell coordinates,
+/// x = column, y = row). `amp` drives brightness and expansion speed; `sigma`
+/// is the ring width. Amplitude decays every frame until the ring is culled.
+@derive(Copy)
+pub struct Ripple {
+    pub x: f64,
+    pub y: f64,
+    pub radius: f64,
+    pub amp: f64,
+    pub sigma: f64,
+}
+
+/// Most rings alive at once; the weakest ring yields to a stronger newcomer.
+pub const MAX_RIPPLES: u64 = 64
+/// Per-frame amplitude multiplier.
+pub const RIPPLE_DECAY: f64 = 0.84
+/// Rings below this amplitude are culled.
+pub const RIPPLE_MIN_AMP: f64 = 0.025
+/// Below this sampled intensity a whitespace cell stays untouched.
+pub const RIPPLE_THRESHOLD: f64 = 0.03
+/// Spawn amplitude ceiling (velocity-scaled motion can ask for more).
+pub const RIPPLE_MAX_AMP: f64 = 1.5
+
+/// The ripple field: every live blood ripple plus the cull distance.
+pub struct Field {
+    pub ripples: Vec<Ripple>,
+    pub max_dim: f64,
+}
+
+pub fn Field.new(rows: u64, cols: u64) -> Field {
+    let diag: f64 = std.f64.hypot(rows.to_f64(), cols.to_f64())
+    Field { ripples: Vec.new(), max_dim: diag * 1.25 }
+}
+
+/// Spawn a ripple at `(x, y)`. When the field is full the newcomer replaces
+/// the weakest ring only if it is stronger; otherwise it is dropped.
+pub fn Field.spawn(mut f: Field, x: f64, y: f64, amp_in: f64) {
+    let amp: f64 = if amp_in > RIPPLE_MAX_AMP { RIPPLE_MAX_AMP } else { amp_in }
+    if amp <= 0.0 {
+        return
+    }
+    let rp: Ripple = Ripple { x: x, y: y, radius: 0.4, amp: amp, sigma: 1.05 }
+    if f.ripples.len() >= MAX_RIPPLES {
+        let weakest: u64 = 0
+        let wamp: f64 = f.ripples[0].amp
+        let wi: u64 = 1
+        while wi < f.ripples.len() {
+            let cand: f64 = f.ripples[wi].amp
+            if cand < wamp {
+                wamp = cand
+                weakest = wi
+            }
+            wi += 1
+        }
+        if amp > wamp {
+            f.ripples[weakest] = rp
+        }
+    } else {
+        f.ripples.push(rp)
+    }
+}
+
+/// Grow and fade every ring; cull spent ones (swap-remove).
+pub fn Field.advance(mut f: Field) {
+    let i: u64 = 0
+    while i < f.ripples.len() {
+        let rp: Ripple = f.ripples[i]
+        let grown: Ripple = rp
+        grown.radius += 0.85 + 1.7 * rp.amp
+        grown.amp *= RIPPLE_DECAY
+        grown.sigma = 1.05 + 0.24 * grown.radius
+        f.ripples[i] = grown
+        if grown.amp < RIPPLE_MIN_AMP || grown.radius > f.max_dim {
+            let lasti: u64 = f.ripples.len() - 1
+            f.ripples[i] = f.ripples[lasti]
+            f.ripples.truncate(lasti)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Total remaining amplitude (used to decide whether a frame still animates).
+pub fn Field.energy(f: Field) -> f64 {
+    let total: f64 = 0.0
+    let i: u64 = 0
+    while i < f.ripples.len() {
+        total += f.ripples[i].amp
+        i += 1
+    }
+    total
+}
+
+/// Sample the field onto a `rows * cols` intensity grid. Rings are drawn as
+/// gaussian bands around their radius; the vertical axis is compressed so
+/// rings look round on ~2:1 terminal cells.
+pub fn Field.intensity(f: Field, rows: u64, cols: u64) -> Vec<f64> {
+    let n: u64 = rows * cols
+    let grid: Vec<f64> = Vec.with_capacity(n)
+    for _zero in 0..n {
+        grid.push(0.0)
+    }
+    let k: u64 = 0
+    while k < f.ripples.len() {
+        let rp: Ripple = f.ripples[k]
+        let reach: f64 = rp.radius + 3.0 * rp.sigma
+        let y1_raw: f64 = rp.y + reach
+        let x1_raw: f64 = rp.x + reach
+        if y1_raw < 0.0 || x1_raw < 0.0 {
+            k += 1
+            continue
+        }
+        let ytop: f64 = rows.to_f64() - 1.0
+        let xtop: f64 = cols.to_f64() - 1.0
+        let y0f: f64 = if rp.y - reach < 0.0 { 0.0 } else { rp.y - reach }
+        let y1f: f64 = if y1_raw > ytop { ytop } else { y1_raw }
+        let x0f: f64 = if rp.x - reach < 0.0 { 0.0 } else { rp.x - reach }
+        let x1f: f64 = if x1_raw > xtop { xtop } else { x1_raw }
+        let y0: u64 = y0f.to_u64()
+        let y1: u64 = y1f.to_u64()
+        let x0: u64 = x0f.to_u64()
+        let x1: u64 = x1f.to_u64()
+        let inv2s2: f64 = 1.0 / (2.0 * rp.sigma * rp.sigma)
+        let yi: u64 = y0
+        while yi <= y1 {
+            let dy: f64 = (yi.to_f64() + 0.5 - rp.y) * 0.55
+            let xi: u64 = x0
+            while xi <= x1 {
+                let dx: f64 = xi.to_f64() + 0.5 - rp.x
+                let d: f64 = std.f64.sqrt(dx * dx + dy * dy)
+                let ring: f64 = d - rp.radius
+                let w: f64 = std.f64.exp(-(ring * ring) * inv2s2)
+                grid[yi * cols + xi] += rp.amp * w
+                xi += 1
+            }
+            yi += 1
+        }
+        k += 1
+    }
+    grid
+}
+
+/// Map an intensity (0..1+, clamped) onto a packed `0xRRGGBB` blood red:
+/// dark maroon through blood red to a hot bright red.
+pub fn ripple_packed(inten: f64) -> u32 {
+    let t: f64 = if inten > 1.0 { 1.0 } else { if inten < 0.0 { 0.0 } else { inten } }
+    let tt: f64 = t * t
+    let rr: u32 = (26.0 + 229.0 * t).to_u32()
+    let gg: u32 = (4.0 + 30.0 * tt).to_u32()
+    let bb: u32 = (2.0 + 20.0 * tt * t).to_u32()
+    (rr << 16) | (gg << 8) | bb
+}

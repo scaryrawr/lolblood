@@ -1,0 +1,135 @@
+namespace lolblood
+
+test "sl-like stream: glyphs survive, ripples bloom in whitespace" {
+    let engine: Engine = Engine.new(6, 20)
+    let f1: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[3;11H========\x1b[?2026l")
+    engine.ingest(f1)
+    let f2: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[3;10H========\x1b[?2026l")
+    engine.ingest(f2)
+    engine.finish()
+    let text: str = std.text.from_utf8_slice(engine.out.view_of())?
+    assert text.contains("========")
+    assert text.contains("48;2;")
+    assert engine.frames >= 2
+}
+
+test "moving content spawns stronger ripples than static content" {
+    let moving: Engine = Engine.new(4, 20)
+    let m1: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[2;10H####\x1b[?2026l")
+    moving.ingest(m1)
+    let m2: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[2;9H####\x1b[?2026l")
+    moving.ingest(m2)
+    let still: Engine = Engine.new(4, 20)
+    let s1: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[2;10H####\x1b[?2026l")
+    still.ingest(s1)
+    let s2: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[2;10H####\x1b[?2026l")
+    still.ingest(s2)
+    // the moving engine detected a velocity, so its newest ripple is stronger
+    let moving_amp: f64 = 0.0
+    let mi: u64 = 0
+    while mi < moving.field.ripples.len() {
+        if moving.field.ripples[mi].amp > moving_amp {
+            moving_amp = moving.field.ripples[mi].amp
+        }
+        mi += 1
+    }
+    let still_amp: f64 = 0.0
+    let si: u64 = 0
+    while si < still.field.ripples.len() {
+        if still.field.ripples[si].amp > still_amp {
+            still_amp = still.field.ripples[si].amp
+        }
+        si += 1
+    }
+    assert moving_amp > still_amp
+}
+
+test "idle stream stays quiet after the first frame" {
+    let engine: Engine = Engine.new(4, 10)
+    let b1: Vec<u8> = std.bytes.of_str("\x1b[H")
+    engine.ingest(b1)
+    let after_first: u64 = engine.out.len()
+    let b2: Vec<u8> = std.bytes.of_str("")
+    engine.ingest(b2)
+    assert engine.out.len() == after_first
+    assert engine.frames == 1
+}
+
+test "cmatrix-like burst without markers flushes per chunk" {
+    let engine: Engine = Engine.new(3, 8)
+    let b1: Vec<u8> = std.bytes.of_str("\x1b[2J\x1b[Habc")
+    engine.ingest(b1)
+    let b2: Vec<u8> = std.bytes.of_str("\x1b[2d\x1b[3dXYZ")
+    engine.ingest(b2)
+    let text: str = std.text.from_utf8_slice(engine.out.view_of())?
+    assert text.contains("abc")
+    assert text.contains("XYZ")
+    assert engine.frames >= 2
+}
+
+test "cursor visibility passes through and restores" {
+    let engine: Engine = Engine.new(2, 6)
+    let b1: Vec<u8> = std.bytes.of_str("\x1b[?25lhello")
+    engine.ingest(b1)
+    let text1: str = std.text.from_utf8_slice(engine.out.view_of())?
+    assert text1.contains("\x1b[?25l")
+    assert text1.contains("hello")
+    engine.finish()
+    let text2: str = std.text.from_utf8_slice(engine.out.view_of())?
+    assert text2.contains("\x1b[?25h")
+}
+
+test "alternate screen passes through and is left at finish" {
+    let engine: Engine = Engine.new(2, 6)
+    let b1: Vec<u8> = std.bytes.of_str("\x1b[?1049h\x1b[Hmatrix")
+    engine.ingest(b1)
+    let t1: str = std.text.from_utf8_slice(engine.out.view_of())?
+    assert t1.contains("\x1b[?1049h")
+    engine.finish()
+    let t2: str = std.text.from_utf8_slice(engine.out.view_of())?
+    assert t2.contains("\x1b[?1049l")
+}
+
+test "colored content keeps its colors" {
+    let engine: Engine = Engine.new(2, 10)
+    let b1: Vec<u8> = std.bytes.of_str("\x1b[32mok\x1b[39m")
+    engine.ingest(b1)
+    // replay through a fresh terminal: green fg must survive on 'ok'
+    let replay: vt.Terminal = vt.Terminal.new(2, 10)
+    replay.feed(engine.out.view_of())
+    let st: vt.Style = replay.style_at(0, 0)
+    let fg: vt.Color = st.fg.to_color()
+    let is_green: bool = match fg {
+        .Rgb { r, g, b } => r == 0 && g == 205 && b == 0,
+        .Indexed(idx) => idx == 2,
+        .Default => false,
+    }
+    assert is_green
+}
+
+test "ripple backgrounds never cover content" {
+    let engine: Engine = Engine.new(4, 12)
+    let f1: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[2;4H####\x1b[?2026l")
+    engine.ingest(f1)
+    let f2: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[2;3H####\x1b[?2026l")
+    engine.ingest(f2)
+    engine.finish()
+    // replay our output into a fresh terminal and inspect the final screen
+    let replay: vt.Terminal = vt.Terminal.new(4, 12)
+    replay.feed(engine.out.view_of())
+    let s: Vec<CellSample> = sample_frame(replay, 4, 12)
+    let i: u64 = 0
+    let n: u64 = 4 * 12
+    let has_hash: bool = false
+    while i < n {
+        if s[i].bg != FG_DEFAULT {
+            // only whitespace may carry a ripple background
+            assert s[i].cp == 0
+        }
+        if s[i].cp == 35 {
+            has_hash = true
+        }
+        i += 1
+    }
+    assert has_hash
+}

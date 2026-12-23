@@ -1,0 +1,8 @@
+Package {
+    name: "lolblood"
+    version: "0.1.0"
+    entry: "lolblood.main"
+    // std.os.Libc (term winsize ioctl) needs the Ffi capability; no own C symbols.
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "vt", source: .Blood, caps: [.Env] }]
+}

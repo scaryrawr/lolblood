@@ -1,0 +1,344 @@
+namespace lolblood
+
+/// Sentinel packed color marking "terminal default" (fg or bg).
+pub const FG_DEFAULT: u32 = 0xFFFFFFFF
+
+/// Pack 0-255 channels into `0xRRGGBB`.
+pub fn pack_rgb(r: u32, g: u32, b: u32) -> u32 {
+    (r << 16) | (g << 8) | b
+}
+
+/// Resolve an xterm indexed color (0-255) to `0xRRGGBB` using the standard
+/// 16-color palette, 6x6x6 cube and grayscale ramp.
+pub fn indexed_to_rgb(idx: u8) -> u32 {
+    let i: u64 = idx.to_u64()
+    if i < 16 {
+        if i == 0 {
+            0x000000
+        } else if i == 1 {
+            0xCD0000
+        } else if i == 2 {
+            0x00CD00
+        } else if i == 3 {
+            0xCDCD00
+        } else if i == 4 {
+            0x0000EE
+        } else if i == 5 {
+            0xCD00CD
+        } else if i == 6 {
+            0x00CDCD
+        } else if i == 7 {
+            0xE5E5E5
+        } else if i == 8 {
+            0x7F7F7F
+        } else if i == 9 {
+            0xFF0000
+        } else if i == 10 {
+            0x00FF00
+        } else if i == 11 {
+            0xFFFF00
+        } else if i == 12 {
+            0x5C5CFF
+        } else if i == 13 {
+            0xFF00FF
+        } else if i == 14 {
+            0x00FFFF
+        } else {
+            0xFFFFFF
+        }
+    } else if i < 232 {
+        let v: u64 = i - 16
+        let ri: u64 = v / 36
+        let gi: u64 = (v / 6) % 6
+        let bi: u64 = v % 6
+        let rr: u32 = if ri == 0 { 0 } else { (95 + 40 * (ri - 1)).to_u32() }
+        let gg: u32 = if gi == 0 { 0 } else { (95 + 40 * (gi - 1)).to_u32() }
+        let bb: u32 = if bi == 0 { 0 } else { (95 + 40 * (bi - 1)).to_u32() }
+        pack_rgb(rr, gg, bb)
+    } else {
+        let g: u32 = (8 + 10 * (i - 232)).to_u32()
+        pack_rgb(g, g, g)
+    }
+}
+
+/// Flatten a VT packed color to `0xRRGGBB` (`FG_DEFAULT` for default).
+pub fn color_packed(c: vt.PackedColor) -> u32 {
+    match c.to_color() {
+        .Default => FG_DEFAULT,
+        .Rgb { r, g, b } => pack_rgb(r.to_u32(), g.to_u32(), b.to_u32()),
+        .Indexed(idx) => indexed_to_rgb(idx),
+    }
+}
+
+/// Map a VT style onto this tool's SGR attribute bits:
+/// bit0 bold, bit1 dim, bit2 italic, bit3 underline, bit4 blink,
+/// bit5 reverse, bit6 strike.
+pub fn style_attrs(st: vt.Style) -> u16 {
+    let a: u16 = 0
+    if st.has_attr(vt.ATTR_BOLD) {
+        a = a | 1
+    }
+    if st.has_attr(vt.ATTR_DIM) {
+        a = a | 2
+    }
+    if st.has_attr(vt.ATTR_ITALIC) {
+        a = a | 4
+    }
+    if st.underline() != vt.Underline.None {
+        a = a | 8
+    }
+    if st.has_attr(vt.ATTR_BLINK) {
+        a = a | 16
+    }
+    if st.has_attr(vt.ATTR_REVERSE) {
+        a = a | 32
+    }
+    if st.has_attr(vt.ATTR_STRIKE) {
+        a = a | 64
+    }
+    a
+}
+
+/// Append `cp` to `out` as UTF-8.
+priv fn push_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Absolute cursor position (1-based), as a CSI H sequence.
+priv fn Renderer.emit_cup(mut out: std.bytes.Bytes, row: u64, col: u64) {
+    out.push_str("\x1b[")
+    out.push_u64(row + 1)
+    out.push_str(";")
+    out.push_u64(col + 1)
+    out.push_str("H")
+}
+
+/// Emit the SGR state for a run, resetting first; tracks what is on screen.
+priv fn Renderer.emit_sgr(mut r: Renderer, mut out: std.bytes.Bytes, fg: u32, bg: u32, attrs: u16) {
+    if fg == r.cur_fg && bg == r.cur_bg && attrs == r.cur_attrs {
+        return
+    }
+    out.push_str("\x1b[0")
+    if fg != FG_DEFAULT {
+        out.push_str(";38;2;")
+        out.push_u64(((fg >> 16) & 0xFF).to_u64())
+        out.push_str(";")
+        out.push_u64(((fg >> 8) & 0xFF).to_u64())
+        out.push_str(";")
+        out.push_u64((fg & 0xFF).to_u64())
+    }
+    if bg != FG_DEFAULT {
+        out.push_str(";48;2;")
+        out.push_u64(((bg >> 16) & 0xFF).to_u64())
+        out.push_str(";")
+        out.push_u64(((bg >> 8) & 0xFF).to_u64())
+        out.push_str(";")
+        out.push_u64((bg & 0xFF).to_u64())
+    }
+    if (attrs & 1) != 0 {
+        out.push_str(";1")
+    }
+    if (attrs & 2) != 0 {
+        out.push_str(";2")
+    }
+    if (attrs & 4) != 0 {
+        out.push_str(";3")
+    }
+    if (attrs & 8) != 0 {
+        out.push_str(";4")
+    }
+    if (attrs & 16) != 0 {
+        out.push_str(";5")
+    }
+    if (attrs & 32) != 0 {
+        out.push_str(";7")
+    }
+    if (attrs & 64) != 0 {
+        out.push_str(";9")
+    }
+    out.push_str("m")
+    r.cur_fg = fg
+    r.cur_bg = bg
+    r.cur_attrs = attrs
+}
+
+/// Whether `modes` differs from the mode state last emitted to the terminal.
+pub fn Renderer.mode_delta(r: Renderer, modes: vt.Modes) -> bool {
+    let alt: bool = modes.screen is .Alternate
+    alt != r.last_alt || modes.cursor_visible != r.last_cursor_visible
+}
+
+/// Render one frame as a minimal diff against the last emitted screen.
+///
+/// Original glyphs and their colors are reproduced exactly; blood ripple
+/// backgrounds are painted only onto whitespace cells, so the piped tool's
+/// output is never overwritten. Each frame is wrapped in DEC synchronized
+/// update markers to avoid tearing.
+pub fn Renderer.render_frame(mut r: Renderer, samples: [CellSample], intensity: [f64], modes: vt.Modes, mut out: std.bytes.Bytes) {
+    out.push_str("\x1b[?2026h")
+    if r.first_frame {
+        out.push_str("\x1b[2J")
+        r.first_frame = false
+    }
+    let alt: bool = modes.screen is .Alternate
+    if alt != r.last_alt {
+        if alt {
+            out.push_str("\x1b[?1049h")
+        } else {
+            out.push_str("\x1b[?1049l")
+        }
+        r.last_alt = alt
+    }
+    if modes.cursor_visible != r.last_cursor_visible {
+        if modes.cursor_visible {
+            out.push_str("\x1b[?25h")
+        } else {
+            out.push_str("\x1b[?25l")
+        }
+        r.last_cursor_visible = modes.cursor_visible
+    }
+    // effective target style per cell: ripple backgrounds only on whitespace
+    let n: u64 = r.rows * r.cols
+    let t_style: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let s: CellSample = samples[i]
+        let bg: u32 = s.bg
+        if s.cp == 0 && s.width != 0 && intensity[i] > RIPPLE_THRESHOLD {
+            bg = ripple_packed(intensity[i])
+        }
+        t_style.push(s.fg.to_u64() | (bg.to_u64() << 32))
+        i += 1
+    }
+    // diff-render row by row in style-grouped runs
+    for row in 0..r.rows {
+        let base: u64 = row * r.cols
+        let c: u64 = 0
+        while c < r.cols {
+            let i2: u64 = base + c
+            let same: bool = samples[i2].cp == r.last_cp[i2] && t_style[i2] == r.last_style[i2] && samples[i2].attrs == r.last_attrs[i2]
+            if same {
+                c += 1
+                continue
+            }
+            let run_start: u64 = c
+            let run_end: u64 = c + 1
+            while run_end < r.cols {
+                let j: u64 = base + run_end
+                let style_break: bool = t_style[j] != t_style[base + run_start] || samples[j].attrs != samples[base + run_start].attrs
+                if style_break {
+                    break
+                }
+                let j_same: bool = samples[j].cp == r.last_cp[j] && t_style[j] == r.last_style[j] && samples[j].attrs == r.last_attrs[j]
+                if j_same {
+                    break
+                }
+                run_end += 1
+            }
+            // position, style, text
+            Renderer.emit_cup(mut out, row, run_start)
+            let s0: CellSample = samples[base + run_start]
+            let run_bg: u32 = (t_style[base + run_start] >> 32).to_u32()
+            Renderer.emit_sgr(mut r, mut out, s0.fg, run_bg, s0.attrs)
+            let tc: u64 = run_start
+            while tc < run_end {
+                let sc: CellSample = samples[base + tc]
+                if sc.width == 2 {
+                    push_cp(mut out, sc.cp)
+                    tc += 2
+                } else if sc.width == 0 {
+                    tc += 1
+                } else {
+                    if sc.cp == 0 {
+                        out.push_byte(32)
+                    } else {
+                        push_cp(mut out, sc.cp)
+                    }
+                    tc += 1
+                }
+            }
+            // record what is now on screen
+            let k: u64 = run_start
+            while k < run_end {
+                r.last_cp[base + k] = samples[base + k].cp
+                r.last_style[base + k] = t_style[base + k]
+                r.last_attrs[base + k] = samples[base + k].attrs
+                k += 1
+            }
+            c = run_end
+        }
+    }
+    out.push_str("\x1b[?2026l")
+}
+
+/// Restore terminal state at end of stream: SGR reset, leave alternate
+/// screen if we entered one, cursor visible.
+pub fn Renderer.finish(mut r: Renderer, mut out: std.bytes.Bytes) {
+    if r.cur_fg != FG_DEFAULT || r.cur_bg != FG_DEFAULT || r.cur_attrs != 0 {
+        out.push_str("\x1b[0m")
+        r.cur_fg = FG_DEFAULT
+        r.cur_bg = FG_DEFAULT
+        r.cur_attrs = 0
+    }
+    if r.last_alt {
+        out.push_str("\x1b[?1049l")
+        r.last_alt = false
+    }
+    out.push_str("\x1b[?25h")
+}
+
+/// Fresh renderer whose "last emitted screen" is all blanks in default style.
+pub fn Renderer.new(rows: u64, cols: u64) -> Renderer {
+    let n: u64 = rows * cols
+    let last_cp: Vec<u32> = Vec.with_capacity(n)
+    let last_style: Vec<u64> = Vec.with_capacity(n)
+    let last_attrs: Vec<u16> = Vec.with_capacity(n)
+    let default_style: u64 = FG_DEFAULT.to_u64() | (FG_DEFAULT.to_u64() << 32)
+    for _init in 0..n {
+        last_cp.push(0)
+        last_style.push(default_style)
+        last_attrs.push(0)
+    }
+    Renderer {
+        rows: rows,
+        cols: cols,
+        last_cp: last_cp,
+        last_style: last_style,
+        last_attrs: last_attrs,
+        cur_fg: FG_DEFAULT,
+        cur_bg: FG_DEFAULT,
+        cur_attrs: 0,
+        last_cursor_visible: true,
+        last_alt: false,
+        first_frame: true,
+    }
+}
+
+/// Diff state of the rendered surface plus the mode state last emitted.
+pub struct Renderer {
+    pub rows: u64,
+    pub cols: u64,
+    pub last_cp: Vec<u32>,
+    pub last_style: Vec<u64>,
+    pub last_attrs: Vec<u16>,
+    pub cur_fg: u32,
+    pub cur_bg: u32,
+    pub cur_attrs: u16,
+    pub last_cursor_visible: bool,
+    pub last_alt: bool,
+    pub first_frame: bool,
+}

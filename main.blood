@@ -1,0 +1,62 @@
+namespace lolblood
+
+/// Terminal geometry in cells.
+@derive(Copy)
+pub struct Size {
+    pub rows: u64,
+    pub cols: u64,
+}
+
+pub fn clamp_size(s: Size) -> Size {
+    let rows: u64 = if s.rows < 1 { 1 } else { if s.rows > 512 { 512 } else { s.rows } }
+    let cols: u64 = if s.cols < 1 { 1 } else { if s.cols > 1024 { 1024 } else { s.cols } }
+    Size { rows: rows, cols: cols }
+}
+
+pub fn env_u64(v: Option<str>) -> u64 {
+    match v {
+        .Some(s) => {
+            let p: u64 = std.num.parse_u64(s) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            p
+        }
+        .None => 0,
+    }
+}
+
+/// Geometry of stdout's terminal when it is one (ioctl winsize), else
+/// `$COLUMNS`/`$LINES`, else 80x24.
+pub fn detect_size() -> Size needs { std.os.Libc, std.sys.Env } {
+    let ws: std.sys.Winsize = std.os.term_winsize(1) catch { std.os.Errno { .. } => std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 } }
+    if ws.rows > 0 && ws.cols > 0 {
+        return clamp_size(Size { rows: ws.rows.to_u64(), cols: ws.cols.to_u64() })
+    }
+    let cols_env: u64 = env_u64(std.sys.Env.var_non_empty("COLUMNS"))
+    let lines_env: u64 = env_u64(std.sys.Env.var_non_empty("LINES"))
+    let rows: u64 = if lines_env > 0 { lines_env } else { 24 }
+    let cols: u64 = if cols_env > 0 { cols_env } else { 80 }
+    clamp_size(Size { rows: rows, cols: cols })
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let size: Size = detect_size()
+    let engine: Engine = Engine.new(size.rows, size.cols)
+    let inp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128 * 1024)
+    let more: bool = true
+    while more {
+        inp.clear()
+        let n: u64 = std.sys.Stdio.read_in(mut inp)?
+        if n == 0 {
+            more = false
+        } else {
+            let data: [u8] = inp.view_of()
+            engine.ingest(data)
+            let ok: bool = engine.flush_output()?
+            if !ok {
+                more = false
+            }
+        }
+    }
+    engine.finish()
+    engine.flush_output()?
+    0
+}

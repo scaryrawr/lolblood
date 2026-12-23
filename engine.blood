@@ -1,0 +1,111 @@
+namespace lolblood
+
+/// The lolblood pipeline: a VT emulator fed from the piped stream, a ripple
+/// field driven by frame-over-frame motion, and a diff renderer that keeps the
+/// original output intact while painting blood ripples into its whitespace.
+pub struct Engine {
+    pub term: vt.Terminal,
+    pub field: Field,
+    pub rend: Renderer,
+    pub prev: Vec<CellSample>,
+    pub was_syncing: bool,
+    pub rows: u64,
+    pub cols: u64,
+    pub frames: u64,
+    pub out: std.bytes.Bytes,
+}
+
+pub fn Engine.new(rows: u64, cols: u64) -> Engine {
+    Engine {
+        term: vt.Terminal.with_config(vt.Config {
+            size: vt.GridSize { rows: rows, cols: cols },
+            scrollback: .Disabled,
+            color_scheme: .Dark,
+        }),
+        field: Field.new(rows, cols),
+        rend: Renderer.new(rows, cols),
+        prev: blank_samples(rows, cols),
+        was_syncing: false,
+        rows: rows,
+        cols: cols,
+        frames: 0,
+        out: std.bytes.Bytes.with_capacity(64 * 1024),
+    }
+}
+
+/// Feed a chunk of the piped stream.
+///
+/// Bytes are fed one at a time so DEC synchronized-update markers
+/// (`?2026h`/`?2026l`) give exact frame boundaries (this is how `sl` paints).
+/// Sources without markers (this is how `cmatrix` paints) flush once per
+/// chunk. A frame is only rendered when the grid changed, ripples are still
+/// alive, or terminal modes moved.
+pub fn Engine.ingest(mut e: Engine, data: [u8]) {
+    let one: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = data.len()
+    let i: u64 = 0
+    let ended_sync: bool = false
+    while i < n {
+        one.clear()
+        one.push_byte(data[i])
+        e.term.feed(one.view_of())
+        let modes: vt.Modes = e.term.modes()
+        if modes.sync_output {
+            e.was_syncing = true
+        } else if e.was_syncing {
+            e.was_syncing = false
+            e.process_frame()
+            ended_sync = true
+        }
+        i += 1
+    }
+    // marker-less sources paint one frame per chunk; chunks ending on a
+    // sync-out marker already flushed, empty chunks flush nothing
+    if n > 0 && !e.was_syncing && !ended_sync {
+        e.process_frame()
+    }
+}
+
+/// One pipeline frame: sample, detect motion, spawn velocity-scaled ripples,
+/// advance the field, render the diff.
+pub fn Engine.process_frame(mut e: Engine) {
+    let cur: Vec<CellSample> = sample_frame(e.term, e.rows, e.cols)
+    let motion: Motion = detect_motion(cur, e.prev, e.rows, e.cols)
+    let clusters: Vec<Cluster> = find_clusters(motion, e.rows, e.cols)
+    let k: u64 = 0
+    while k < clusters.len() {
+        let cl: Cluster = clusters[k]
+        e.field.spawn(cl.x, cl.y, cluster_amp(cl))
+        k += 1
+    }
+    e.field.advance()
+    let modes: vt.Modes = e.term.modes()
+    let energy: f64 = e.field.energy()
+    let should: bool = motion.any || energy > RIPPLE_MIN_AMP || e.rend.mode_delta(modes) || e.rend.first_frame
+    if should {
+        let intensity: Vec<f64> = e.field.intensity(e.rows, e.cols)
+        Renderer.render_frame(mut e.rend, cur, intensity, modes, mut e.out)
+        e.frames += 1
+    }
+    e.prev = cur
+}
+
+/// End of stream: flush a half-open sync frame, then restore the terminal.
+pub fn Engine.finish(mut e: Engine) {
+    if e.was_syncing {
+        e.was_syncing = false
+        e.process_frame()
+    }
+    Renderer.finish(mut e.rend, mut e.out)
+}
+
+/// Write pending output to stdout. `false` means the downstream closed.
+pub fn Engine.flush_output(mut e: Engine) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if e.out.len() == 0 {
+        return true
+    }
+    let data: [u8] = e.out.view_of()
+    let ok: bool = std.sys.Stdio.write_out_or_broken_pipe(data)?
+    e.out.clear()
+    ok
+}

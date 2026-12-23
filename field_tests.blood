@@ -1,0 +1,80 @@
+namespace lolblood
+
+test "spawn clamps amplitude and rejects non-positive" {
+    let f: Field = Field.new(24, 80)
+    f.spawn(10.0, 5.0, 9.0)
+    assert f.ripples.len() == 1
+    assert f.ripples[0].amp == RIPPLE_MAX_AMP
+    f.spawn(1.0, 1.0, 0.0)
+    assert f.ripples.len() == 1
+    f.spawn(1.0, 1.0, -2.0)
+    assert f.ripples.len() == 1
+}
+
+test "spawn cap replaces only with something stronger" {
+    let f: Field = Field.new(24, 80)
+    let cap: u64 = MAX_RIPPLES
+    let i: u64 = 0
+    while i < cap {
+        f.spawn(i.to_f64(), 1.0, 1.0)
+        i += 1
+    }
+    assert f.ripples.len() == cap
+    // weaker newcomer is dropped
+    f.spawn(0.0, 0.0, 0.5)
+    assert f.ripples.len() == cap
+    assert f.ripples[0].amp == 1.0
+    // stronger newcomer replaces the weakest slot
+    f.spawn(0.0, 0.0, 2.0)
+    assert f.ripples.len() == cap
+    assert f.ripples[0].amp == RIPPLE_MAX_AMP
+}
+
+test "advance decays, grows and culls" {
+    let f: Field = Field.new(24, 80)
+    f.spawn(10.0, 5.0, 1.0)
+    let amp0: f64 = f.ripples[0].amp
+    let rad0: f64 = f.ripples[0].radius
+    f.advance()
+    assert f.ripples.len() == 1
+    assert f.ripples[0].amp < amp0
+    assert f.ripples[0].radius > rad0
+    let i: u64 = 0
+    while i < 200 {
+        f.advance()
+        i += 1
+    }
+    assert f.ripples.len() == 0
+}
+
+test "intensity peaks at the ring radius" {
+    let f: Field = Field.new(24, 80)
+    f.spawn(40.0, 12.0, 1.0)
+    f.advance()
+    let g: Vec<f64> = f.intensity(24, 80)
+    let center: f64 = g[12 * 80 + 40]
+    let ring_cell: f64 = g[12 * 80 + 43]
+    let far: f64 = g[2 * 80 + 5]
+    assert ring_cell > center
+    assert far < center
+}
+
+test "energy sums amplitudes" {
+    let f: Field = Field.new(24, 80)
+    assert f.energy() == 0.0
+    f.spawn(1.0, 1.0, 0.5)
+    f.spawn(2.0, 2.0, 0.25)
+    assert f.energy() == 0.75
+}
+
+test "red ramp is monotonic blood red" {
+    let lo: u32 = ripple_packed(0.0)
+    let mid: u32 = ripple_packed(0.5)
+    let hi: u32 = ripple_packed(1.0)
+    assert lo < mid
+    assert mid < hi
+    assert ((hi >> 16) & 0xFF) == 255
+    assert hi == 0xFF2216
+    assert ripple_packed(2.0) == hi
+    assert ripple_packed(-1.0) == lo
+}

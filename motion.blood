@@ -1,0 +1,262 @@
+namespace lolblood
+
+/// One sampled viewport cell for a frame.
+///
+/// `cp` is the normalized codepoint (0 for whitespace: empty cell or space,
+/// and for wide-character tail cells). `width` is 0 for tail cells (covered by
+/// their head), 1 for narrow cells and 2 for wide heads. `fg`/`bg` are packed
+/// `0xRRGGBB` with `FG_DEFAULT` marking the terminal default; `attrs` packs
+/// the SGR attribute bits this tool re-emits (see `render.blood`).
+@derive(Copy, Eq, Show)
+pub struct CellSample {
+    pub cp: u32,
+    pub width: u8,
+    pub fg: u32,
+    pub bg: u32,
+    pub attrs: u16,
+}
+
+/// All-blank sample grid matching the terminal geometry.
+pub fn blank_samples(rows: u64, cols: u64) -> Vec<CellSample> {
+    let n: u64 = rows * cols
+    let blank: CellSample = CellSample { cp: 0, width: 1, fg: FG_DEFAULT, bg: FG_DEFAULT, attrs: 0 }
+    let out: Vec<CellSample> = Vec.with_capacity(n)
+    for _blank in 0..n {
+        out.push(blank)
+    }
+    out
+}
+
+/// Snapshot the active VT viewport into normalized cell samples.
+pub fn sample_frame(t: vt.Terminal, rows: u64, cols: u64) -> Vec<CellSample> {
+    let n: u64 = rows * cols
+    let out: Vec<CellSample> = Vec.with_capacity(n)
+    for r in 0..rows {
+        for c in 0..cols {
+            let cell: vt.Cell = t.cell(r, c)
+            let st: vt.Style = t.style_at(r, c)
+            let w: vt.CellWidth = vt.Cell.width(cell)
+            let cp_raw: u32 = vt.Cell.codepoint(cell)
+            let empty: bool = vt.Cell.is_empty(cell)
+            let tail: bool = w is .WideTail
+            let wide: bool = w is .Wide || w is .WideHead
+            let blank: bool = empty || cp_raw == 0x20
+            let cp: u32 = if blank || tail { 0 } else { cp_raw }
+            let width: u8 = if tail { 0 } else { if wide && !blank { 2 } else { 1 } }
+            out.push(CellSample { cp: cp, width: width, fg: color_packed(st.fg), bg: color_packed(st.bg), attrs: style_attrs(st) })
+        }
+    }
+    out
+}
+
+/// Frame-over-frame motion: per-cell change flags plus best-fit shift
+/// velocities per row and per column (0 when no shift explains the change).
+pub struct Motion {
+    pub changed: Vec<bool>,
+    pub any: bool,
+    pub row_vel: Vec<i64>,
+    pub col_vel: Vec<i64>,
+}
+
+/// Largest shift considered when matching a line against its previous frame.
+pub const MAX_SHIFT: i64 = 4
+
+/// Best-fit shift for one line (row or column). `start`/`stride`/`span`
+/// address the line inside the flat grid; a shift `s` explains the change when
+/// `cur[k] == prev[k - s]` for most changed cells.
+priv fn line_velocity(cur: [CellSample], prev: [CellSample], changed: [bool], start: u64, stride: u64, span: u64) -> i64 {
+    let changed_count: u64 = 0
+    let k: u64 = 0
+    while k < span {
+        if changed[start + k * stride] {
+            changed_count += 1
+        }
+        k += 1
+    }
+    if changed_count == 0 {
+        return 0
+    }
+    let best_mm: u64 = changed_count
+    let best_s: i64 = 0
+    let s: i64 = 0 - MAX_SHIFT
+    while s <= MAX_SHIFT {
+        if s != 0 {
+            let mm: u64 = 0
+            let k2: u64 = 0
+            while k2 < span {
+                if changed[start + k2 * stride] {
+                    let src: i64 = k2.to_i64() - s
+                    let src_cp: u32 = 0
+                    if src >= 0 && src.to_u64() < span {
+                        src_cp = prev[start + src.to_u64() * stride].cp
+                    }
+                    if cur[start + k2 * stride].cp != src_cp {
+                        mm += 1
+                    }
+                }
+                k2 += 1
+            }
+            // prefer the shift explaining the most changed cells; on ties the
+            // smallest absolute shift wins, so ambiguous edges stay near zero
+            let sa: i64 = if s < 0 { 0 - s } else { s }
+            let ba: i64 = if best_s < 0 { 0 - best_s } else { best_s }
+            let better: bool = mm < best_mm || (mm == best_mm && sa < ba)
+            if better {
+                best_mm = mm
+                best_s = s
+            }
+        }
+        s += 1
+    }
+    // accept only when the shift explains a clear majority of the change
+    if best_mm * 2 < changed_count {
+        best_s
+    } else {
+        0
+    }
+}
+
+/// Diff two sampled frames into a `Motion`.
+pub fn detect_motion(cur: [CellSample], prev: [CellSample], rows: u64, cols: u64) -> Motion {
+    let n: u64 = rows * cols
+    let changed: Vec<bool> = Vec.with_capacity(n)
+    let any: bool = false
+    let i: u64 = 0
+    while i < n {
+        let d: bool = cur[i].cp != prev[i].cp
+        changed.push(d)
+        if d {
+            any = true
+        }
+        i += 1
+    }
+    let row_vel: Vec<i64> = Vec.with_capacity(rows)
+    for r in 0..rows {
+        row_vel.push(line_velocity(cur, prev, changed, r * cols, 1, cols))
+    }
+    let col_vel: Vec<i64> = Vec.with_capacity(cols)
+    for c in 0..cols {
+        col_vel.push(line_velocity(cur, prev, changed, c, cols, rows))
+    }
+    Motion { changed: changed, any: any, row_vel: row_vel, col_vel: col_vel }
+}
+
+/// A blob of changed cells: ripple spawn site with its local motion speed.
+@derive(Copy)
+pub struct Cluster {
+    pub x: f64,
+    pub y: f64,
+    pub size: u64,
+    pub speed: f64,
+}
+
+/// Cap on ripples spawned per frame (biggest clusters win).
+pub const MAX_CLUSTERS_PER_FRAME: u64 = 10
+
+/// Ripple amplitude from cluster size and local velocity: fast motion
+/// (the train, a falling matrix column) makes stronger, faster ripples.
+pub fn cluster_amp(cl: Cluster) -> f64 {
+    let amp: f64 = 0.22 + cl.size.to_f64() / 70.0 + cl.speed * 0.30
+    if amp > RIPPLE_MAX_AMP {
+        RIPPLE_MAX_AMP
+    } else {
+        amp
+    }
+}
+
+/// Group changed cells into 8-connected clusters, biggest first (capped).
+pub fn find_clusters(motion: Motion, rows: u64, cols: u64) -> Vec<Cluster> {
+    let n: u64 = rows * cols
+    let visited: Vec<bool> = Vec.with_capacity(n)
+    for _v in 0..n {
+        visited.push(false)
+    }
+    let stack: Vec<u64> = Vec.new()
+    let clusters: Vec<Cluster> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        if motion.changed[i] && !visited[i] {
+            visited[i] = true
+            stack.clear()
+            stack.push(i)
+            let sum_x: f64 = 0.0
+            let sum_y: f64 = 0.0
+            let size: u64 = 0
+            let si: u64 = 0
+            while si < stack.len() {
+                let idx: u64 = stack[si]
+                si += 1
+                let r: u64 = idx / cols
+                let c: u64 = idx % cols
+                sum_x += c.to_f64()
+                sum_y += r.to_f64()
+                size += 1
+                let d: u64 = 0
+                while d < 9 {
+                    if d != 4 {
+                        let dr: i64 = (d / 3).to_i64() - 1
+                        let dc: i64 = (d % 3).to_i64() - 1
+                        let nr: i64 = r.to_i64() + dr
+                        let nc: i64 = c.to_i64() + dc
+                        if nr >= 0 && nc >= 0 && nr.to_u64() < rows && nc.to_u64() < cols {
+                            let nidx: u64 = nr.to_u64() * cols + nc.to_u64()
+                            if motion.changed[nidx] && !visited[nidx] {
+                                visited[nidx] = true
+                                stack.push(nidx)
+                            }
+                        }
+                    }
+                    d += 1
+                }
+            }
+            let inv: f64 = 1.0 / size.to_f64()
+            let cx: f64 = sum_x * inv + 0.5
+            let cy: f64 = sum_y * inv + 0.5
+            let ri: u64 = (sum_y * inv).to_u64()
+            let ci: u64 = (sum_x * inv).to_u64()
+            // defensive: synthetic motions may carry shorter velocity vectors
+            let rv: i64 = 0
+            if ri < motion.row_vel.len() {
+                rv = motion.row_vel[ri]
+            }
+            let cv: i64 = 0
+            if ci < motion.col_vel.len() {
+                cv = motion.col_vel[ci]
+            }
+            let speed: f64 = std.f64.abs(rv.to_f64())
+            let cv_abs: f64 = std.f64.abs(cv.to_f64())
+            let final_speed: f64 = if cv_abs > speed { cv_abs } else { speed }
+            clusters.push(Cluster { x: cx, y: cy, size: size, speed: final_speed })
+        }
+        i += 1
+    }
+    // selection without sort: pull the biggest clusters first
+    let picked: Vec<Cluster> = Vec.new()
+    let taken: Vec<bool> = Vec.with_capacity(clusters.len())
+    let t0: u64 = 0
+    while t0 < clusters.len() {
+        taken.push(false)
+        t0 += 1
+    }
+    let pick: u64 = 0
+    while pick < MAX_CLUSTERS_PER_FRAME && pick < clusters.len() {
+        let best: u64 = clusters.len()
+        let b: u64 = 0
+        while b < clusters.len() {
+            if !taken[b] {
+                let is_best: bool = if best == clusters.len() { true } else { clusters[best].size < clusters[b].size }
+                if is_best {
+                    best = b
+                }
+            }
+            b += 1
+        }
+        if best == clusters.len() {
+            break
+        }
+        taken[best] = true
+        picked.push(clusters[best])
+        pick += 1
+    }
+    picked
+}

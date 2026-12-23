@@ -1,0 +1,148 @@
+namespace lolblood
+
+test "samples normalize blanks" {
+    let t: vt.Terminal = vt.Terminal.new(2, 6)
+    t.feed_str("AB CD")
+    let s: Vec<CellSample> = sample_frame(t, 2, 6)
+    assert s[0].cp == 65
+    assert s[1].cp == 66
+    assert s[2].cp == 0
+    assert s[2].width == 1
+    assert s[3].cp == 67
+    assert s[4].cp == 68
+    assert s[5].cp == 0
+    assert s[6].cp == 0
+}
+
+test "detects leftward motion velocity" {
+    let prev: Vec<CellSample> = blank_samples(1, 12)
+    let i: u64 = 3
+    while i <= 10 {
+        prev[i].cp = 84
+        i += 1
+    }
+    let cur: Vec<CellSample> = blank_samples(1, 12)
+    let j: u64 = 2
+    while j <= 9 {
+        cur[j].cp = 84
+        j += 1
+    }
+    let m: Motion = detect_motion(cur, prev, 1, 12)
+    assert m.any
+    assert m.row_vel[0] == -1
+}
+
+test "detects downward motion velocity in columns" {
+    let prev: Vec<CellSample> = blank_samples(6, 2)
+    prev[0].cp = 64
+    prev[1].cp = 64
+    prev[2].cp = 64
+    let cur: Vec<CellSample> = blank_samples(6, 2)
+    cur[1].cp = 64
+    cur[2].cp = 64
+    cur[3].cp = 64
+    let m: Motion = detect_motion(cur, prev, 6, 2)
+    assert m.any
+    assert m.col_vel[0] == 1
+}
+
+test "no motion means no velocity" {
+    let s: Vec<CellSample> = blank_samples(1, 8)
+    s[2].cp = 65
+    let m: Motion = detect_motion(s, s, 1, 8)
+    assert m.any == false
+    assert m.row_vel[0] == 0
+}
+
+test "random churn does not invent velocity" {
+    let prev: Vec<CellSample> = blank_samples(1, 16)
+    prev[1].cp = 65
+    prev[5].cp = 66
+    prev[9].cp = 67
+    let cur: Vec<CellSample> = blank_samples(1, 16)
+    cur[3].cp = 88
+    cur[7].cp = 89
+    cur[12].cp = 90
+    let m: Motion = detect_motion(cur, prev, 1, 16)
+    assert m.any
+    assert m.row_vel[0] == 0
+}
+
+test "clusters group adjacent changes and rank by size" {
+    let changed: Vec<bool> = Vec.new()
+    let ten: u64 = 10
+    for i in 0..ten {
+        let hot: bool = i == 0 || i == 1 || i == 2 || i == 9
+        changed.push(hot)
+    }
+    let rv: Vec<i64> = Vec.new()
+    rv.push(0)
+    let cv: Vec<i64> = Vec.new()
+    let c10: u64 = 0
+    while c10 < 10 {
+        cv.push(0)
+        c10 += 1
+    }
+    let m: Motion = Motion { changed: changed, any: true, row_vel: rv, col_vel: cv }
+    let cs: Vec<Cluster> = find_clusters(m, 1, 10)
+    assert cs.len() == 2
+    assert cs[0].size == 3
+    assert cs[1].size == 1
+    assert cs[0].x == 1.5
+    assert cs[1].x == 9.5
+}
+
+test "cluster cap keeps the biggest clusters" {
+    let width: u64 = 60
+    let changed: Vec<bool> = Vec.new()
+    // ten isolated single cells, spaced far apart (no 8-connectivity)
+    let i: u64 = 0
+    while i < width {
+        let hot: bool = i == 5 || i == 11 || i == 17 || i == 23 || i == 29 || i == 35 || i == 41 || i == 47 || i == 53 || i == 59
+        changed.push(hot)
+        i += 1
+    }
+    let rv: Vec<i64> = Vec.new()
+    let j: u64 = 0
+    while j < 1 {
+        rv.push(0)
+        j += 1
+    }
+    let cv: Vec<i64> = Vec.new()
+    let c60: u64 = 0
+    while c60 < width {
+        cv.push(0)
+        c60 += 1
+    }
+    let m: Motion = Motion { changed: changed, any: true, row_vel: rv, col_vel: cv }
+    let cs: Vec<Cluster> = find_clusters(m, 1, width)
+    assert cs.len() == 10
+    // cap trims to MAX_CLUSTERS_PER_FRAME even with more candidates
+    let m2_changed: Vec<bool> = Vec.new()
+    let k: u64 = 0
+    while k < 100 {
+        let hot: bool = k % 7 == 3
+        m2_changed.push(hot)
+        k += 1
+    }
+    let rv2: Vec<i64> = Vec.new()
+    rv2.push(0)
+    let cv2: Vec<i64> = Vec.new()
+    let c100: u64 = 0
+    while c100 < 100 {
+        cv2.push(0)
+        c100 += 1
+    }
+    let m2: Motion = Motion { changed: m2_changed, any: true, row_vel: rv2, col_vel: cv2 }
+    let cs2: Vec<Cluster> = find_clusters(m2, 1, 100)
+    assert cs2.len() <= MAX_CLUSTERS_PER_FRAME
+}
+
+test "cluster amplitude scales with size and speed" {
+    let slow: Cluster = Cluster { x: 5.0, y: 5.0, size: 4, speed: 0.0 }
+    let fast: Cluster = Cluster { x: 5.0, y: 5.0, size: 4, speed: 2.0 }
+    let big: Cluster = Cluster { x: 5.0, y: 5.0, size: 400, speed: 0.0 }
+    assert cluster_amp(fast) > cluster_amp(slow)
+    assert cluster_amp(big) > cluster_amp(slow)
+    assert cluster_amp(big) <= RIPPLE_MAX_AMP
+}
