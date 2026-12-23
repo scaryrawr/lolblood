@@ -1,0 +1,492 @@
+namespace lolblood
+
+/// How fast ripples travel: the wave equation's `c^2` in pixels^2 per tick.
+/// Blood is thick, so waves crawl (~0.4 pixel per tick).
+pub const WAVE_C2: f64 = 0.16
+/// Per-tick velocity retention: waves ring for a second or two.
+pub const VEL_DAMP: f64 = 0.98
+/// Per-tick height retention: a tiny leak so the surface never drifts.
+pub const HEIGHT_DAMP: f64 = 0.999
+/// Viscosity: how strongly neighbouring velocities are averaged, which
+/// smooths away grid-scale sparkle and leaves thick, rounded swells.
+pub const VISCOSITY: f64 = 0.03
+/// Impulse strength of one cell of fully arriving (or leaving) glyph.
+pub const KICK_BASE: f64 = 0.05
+/// How much screen activity (fraction of cells changing) halves the kick:
+/// a crowded stream like a matrix rain churns the pool without drowning it.
+pub const KICK_CROWD: f64 = 0.09
+/// Gaussian width (pixels) of a glyph's displacement: soft bumps, not pixels.
+pub const FORCE_SIGMA: f64 = 2.0
+/// Blur radius in pixels (taps run `-R..=R`).
+pub const FORCE_RADIUS: i64 = 5
+/// Faint rain keeping the pool alive while nothing moves.
+pub const AMBIENT_SPLASHES: u64 = 2
+pub const AMBIENT_AMP: f64 = 0.0025
+pub const AMBIENT_SIGMA: f64 = 2.2
+/// A visible drip plops into the pool every `DRIP_MIN..DRIP_MIN + DRIP_SPAN` ticks.
+pub const DRIP_AMP: f64 = 0.05
+pub const DRIP_SIGMA: f64 = 1.1
+pub const DRIP_MIN: u64 = 70
+pub const DRIP_SPAN: u64 = 130
+/// How hard a moving window edge shoves the liquid beside it, per pixel it
+/// moved (dragging the edge sends a train of these).
+pub const WALL_KICK: f64 = 0.022
+/// Most pixels of edge movement one resize counts, so jumping straight to a
+/// new size sloshes the pool instead of erupting it.
+pub const WALL_REACH: f64 = 3.0
+/// Width (pixels) of the band of liquid a moving edge pushes.
+pub const WALL_SIGMA: f64 = 2.5
+
+/// Slope gain before saturation: bigger shows gentler waves.
+pub const SHADE_SLOPE: f64 = 12.0
+/// Slopes weaker than `1 / SHADE_SOFT` (after the gain) are squashed toward
+/// flat, so faint far-field swells cost nothing to draw and only real wave
+/// fronts light up.
+pub const SHADE_SOFT: f64 = 1.5
+/// How much the saturated slope tilts the surface normal.
+pub const SHADE_TILT: f64 = 1.0
+/// Brightness response to light on the slope / to the surface height.
+pub const SHADE_TONE: f64 = 1.0
+pub const SHADE_HEIGHT: f64 = 0.18
+pub const SHADE_HEIGHT_SCALE: f64 = 3.0
+/// Tone added by the wet glint on lit crests.
+pub const SHADE_GLINT: f64 = 0.3
+/// Tone taken away toward the corners: the pool has depth at its edges.
+pub const SHADE_VIGNETTE: f64 = 0.14
+/// Palette entries the tone is quantized to. Fewer steps share more exact
+/// colors between neighbours (less to draw); more steps look smoother.
+pub const RAMP_STEPS: u64 = 64
+/// A pixel keeps its palette step until the tone is this many steps away
+/// (more than the half step of plain rounding), so a tone hovering on a
+/// boundary does not flicker between two colors.
+pub const SHADE_HOLD: f64 = 0.8
+/// Light direction (top-left, toward the viewer) and its half vector with
+/// the view axis; both unit length.
+pub const LIGHT_X: f64 = -0.4511
+pub const LIGHT_Y: f64 = -0.5514
+pub const LIGHT_Z: f64 = 0.7017
+pub const HALF_X: f64 = -0.2445
+pub const HALF_Y: f64 = -0.2989
+pub const HALF_Z: f64 = 0.9225
+
+/// The blood pool: a damped height field at half-block resolution (two
+/// square pixels per terminal row), so ripples are round on screen.
+///
+/// Every grid carries a one-pixel mirror border (`stride = w + 2`) that keeps
+/// the stencil loops branch-free and makes the walls reflect waves.
+pub struct Liquid {
+    pub w: u64,
+    pub h: u64,
+    pub stride: u64,
+    pub height: Vec<f64>,
+    pub vel: Vec<f64>,
+    pub next: Vec<f64>,
+    pub force: Vec<f64>,
+    pub blur: Vec<f64>,
+    pub taps: Vec<f64>,
+    pub ramp: Vec<u32>,
+    pub vignette: Vec<f64>,
+    pub hold: Vec<u8>,
+    pub crowd: f64,
+    pub tick: u64,
+    pub next_drip: u64,
+    pub rng: u64,
+}
+
+priv fn zeros(n: u64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity(n)
+    for _z in 0..n {
+        v.push(0.0)
+    }
+    v
+}
+
+/// The dark-blood palette as `RAMP_STEPS` entries: black at the bottom, clotted
+/// maroon, the resting pool in the lower middle, glossy arterial red on lit
+/// slopes, and a pinkish wet sheen at the very top. Never orange, never white.
+pub fn blood_ramp() -> Vec<u32> {
+    let pos: Vec<f64> = [0.0, 0.2, 0.4, 0.55, 0.72, 0.88, 0.96, 1.0]
+    let red: Vec<f64> = [0.0, 20.0, 48.0, 78.0, 122.0, 176.0, 222.0, 250.0]
+    let grn: Vec<f64> = [0.0, 1.0, 3.0, 6.0, 10.0, 20.0, 44.0, 100.0]
+    let blu: Vec<f64> = [0.0, 3.0, 6.0, 9.0, 12.0, 20.0, 38.0, 88.0]
+    let out: Vec<u32> = Vec.with_capacity(RAMP_STEPS)
+    let last: f64 = (RAMP_STEPS - 1).to_f64()
+    for i in 0..RAMP_STEPS {
+        let t: f64 = i.to_f64() / last
+        let s: u64 = 0
+        while s + 2 < pos.len() && t > pos[s + 1] {
+            s += 1
+        }
+        let span: f64 = pos[s + 1] - pos[s]
+        let f: f64 = if span > 0.0 { (t - pos[s]) / span } else { 0.0 }
+        let r: f64 = red[s] + (red[s + 1] - red[s]) * f
+        let g: f64 = grn[s] + (grn[s + 1] - grn[s]) * f
+        let b: f64 = blu[s] + (blu[s + 1] - blu[s]) * f
+        out.push(pack_rgb(channel(r), channel(g), channel(b)))
+    }
+    out
+}
+
+/// A pool for a terminal of `rows` x `cols` cells.
+pub fn Liquid.new(rows: u64, cols: u64) -> Liquid {
+    let w: u64 = cols
+    let h: u64 = rows * 2
+    let stride: u64 = w + 2
+    let n: u64 = stride * (h + 2)
+    let taps: Vec<f64> = Vec.new()
+    let sum: f64 = 0.0
+    let k: i64 = 0 - FORCE_RADIUS
+    while k <= FORCE_RADIUS {
+        let kf: f64 = k.to_f64()
+        let tap: f64 = std.f64.exp(0.0 - kf * kf / (2.0 * FORCE_SIGMA * FORCE_SIGMA))
+        taps.push(tap)
+        sum += tap
+        k += 1
+    }
+    for weight in mut taps {
+        weight = weight / sum
+    }
+    let vignette: Vec<f64> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let vy: f64 = (y.to_f64() + 0.5 - h.to_f64() / 2.0) / (h.to_f64() / 2.0)
+        for x in 0..w {
+            let vx: f64 = (x.to_f64() + 0.5 - w.to_f64() / 2.0) / (w.to_f64() / 2.0)
+            vignette.push(SHADE_VIGNETTE * (0.6 * vx * vx + 0.8 * vy * vy))
+        }
+    }
+    let held: Vec<u8> = Vec.with_capacity(w * h)
+    for _px in 0..(w * h) {
+        held.push(0)
+    }
+    Liquid {
+        w: w,
+        h: h,
+        stride: stride,
+        height: zeros(n),
+        vel: zeros(n),
+        next: zeros(n),
+        force: zeros(n),
+        blur: zeros(n),
+        taps: taps,
+        ramp: blood_ramp(),
+        vignette: vignette,
+        hold: held,
+        crowd: 0.0,
+        tick: 0,
+        next_drip: 40,
+        rng: 0x9E3779B97F4A7C15,
+    }
+}
+
+/// Uniform random in `[0, 1)` (xorshift64): ambient motion need not be
+/// reproducible between runs, but it must be cheap.
+pub fn Liquid.rand(mut l: Liquid) -> f64 {
+    let x: u64 = l.rng
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    l.rng = x
+    (x >> 11).to_f64() / 9007199254740992.0
+}
+
+/// The same pool in a window of `rows` x `cols`. The surface both sizes share
+/// carries over, waves and all, and each edge that moved shoves the liquid
+/// beside it like a paddle: pulled in, it piles the blood up against the
+/// wall; pushed out, the pool slumps after it. Either way a wave rolls across
+/// and bounces back.
+pub fn Liquid.resized(l: Liquid, rows: u64, cols: u64) -> Liquid {
+    let n: Liquid = Liquid.new(rows, cols)
+    let w: u64 = std.num.min(l.w, n.w)
+    let h: u64 = std.num.min(l.h, n.h)
+    let level: f64 = 0.0
+    for y in 0..h {
+        for x in 0..w {
+            let from: u64 = l.at(x, y)
+            let to: u64 = n.at(x, y)
+            n.height[to] = l.height[from]
+            n.vel[to] = l.vel[from]
+            n.hold[y * n.w + x] = l.hold[y * l.w + x]
+            level += l.height[from]
+        }
+    }
+    // the part cut away took its share of the surface with it: the level
+    // stays where it was
+    let mean: f64 = level / (n.w * n.h).to_f64()
+    for y in 0..n.h {
+        for x in 0..n.w {
+            let i: u64 = n.at(x, y)
+            n.height[i] = n.height[i] - mean
+        }
+    }
+    n.crowd = l.crowd
+    n.tick = l.tick
+    n.next_drip = l.next_drip
+    n.rng = l.rng
+    n.shove(true, l.w, n.w)
+    n.shove(false, l.h, n.h)
+    n.mirror()
+    n
+}
+
+/// The right wall (`across`) or the bottom wall moved from pixel `was` to
+/// `now`: give the liquid along it a push that leaves as a wave. The push is
+/// a crest against the wall with the trough that feeds it behind (a Ricker
+/// profile, evened out to sum to zero), so it launches a ripple without
+/// raising or lowering any part of the pool for good.
+priv fn Liquid.shove(mut l: Liquid, across: bool, was: u64, now: u64) {
+    if was == now {
+        return
+    }
+    let moved: f64 = std.f64.min(std.f64.abs(now.to_f64() - was.to_f64()), WALL_REACH)
+    let amp: f64 = (if now < was { WALL_KICK } else { 0.0 - WALL_KICK }) * moved
+    let along: u64 = if across { l.h } else { l.w }
+    let depth: u64 = if across { l.w } else { l.h }
+    let band: u64 = std.num.min(std.f64.ceil(4.0 * WALL_SIGMA).to_u64(), depth)
+    let profile: Vec<f64> = Vec.with_capacity(band)
+    let sum: f64 = 0.0
+    for k in 0..band {
+        let gap: f64 = k.to_f64() + 0.5
+        let u: f64 = gap * gap / (WALL_SIGMA * WALL_SIGMA)
+        let p: f64 = (1.0 - u) * std.f64.exp(0.0 - u / 2.0)
+        profile.push(p)
+        sum += p
+    }
+    let mean: f64 = sum / std.num.max(band, 1).to_f64()
+    for p in mut profile {
+        p = p - mean
+    }
+    // the wall is not a ruler: its push wobbles a little along its length
+    let phase: f64 = l.rand() * 6.2832
+    for a in 0..along {
+        let wobble: f64 = 1.0 + 0.3 * std.f64.sin(a.to_f64() * 0.35 + phase)
+        for k in 0..band {
+            let d: u64 = depth - 1 - k
+            let i: u64 = if across { l.at(d, a) } else { l.at(a, d) }
+            l.vel[i] += amp * wobble * profile[k]
+        }
+    }
+}
+
+/// Pixel index of `(x, y)` (0-based, inside the border).
+pub fn Liquid.at(l: Liquid, x: u64, y: u64) -> u64 {
+    (y + 1) * l.stride + x + 1
+}
+
+/// A Gaussian impulse of velocity at pixel position `(x, y)`: a drop landing.
+pub fn Liquid.splash(mut l: Liquid, x: f64, y: f64, amp: f64, sigma: f64) {
+    // pixels whose centers lie within 3 sigma, so the footprint mirrors exactly
+    let reach: f64 = 3.0 * sigma
+    let x_lo: f64 = std.f64.ceil(x - reach - 0.5)
+    let x_hi: f64 = std.f64.floor(x + reach - 0.5)
+    let y_lo: f64 = std.f64.ceil(y - reach - 0.5)
+    let y_hi: f64 = std.f64.floor(y + reach - 0.5)
+    let max_x: f64 = l.w.to_f64() - 1.0
+    let max_y: f64 = l.h.to_f64() - 1.0
+    if x_hi < 0.0 || y_hi < 0.0 || x_lo > max_x || y_lo > max_y {
+        return
+    }
+    let x0: u64 = if x_lo < 0.0 { 0 } else { x_lo.to_u64() }
+    let y0: u64 = if y_lo < 0.0 { 0 } else { y_lo.to_u64() }
+    let x1: u64 = if x_hi > max_x { l.w - 1 } else { x_hi.to_u64() }
+    let y1: u64 = if y_hi > max_y { l.h - 1 } else { y_hi.to_u64() }
+    let inv: f64 = 1.0 / (2.0 * sigma * sigma)
+    for yi in y0..=y1 {
+        let dy: f64 = yi.to_f64() + 0.5 - y
+        for xi in x0..=x1 {
+            let dx: f64 = xi.to_f64() + 0.5 - x
+            let idx: u64 = l.at(xi, yi)
+            l.vel[idx] += amp * std.f64.exp(0.0 - (dx * dx + dy * dy) * inv)
+        }
+    }
+}
+
+/// Push the pool with the change in screen occupancy: `delta[r * cols + c]`
+/// is positive where something arrived in the cell this frame and negative
+/// where something left. A moving glyph therefore raises a crest at its bow
+/// and leaves a trough at its stern, which is exactly a wake.
+///
+/// Crowded screens are damped: the more cells change at once, the weaker each
+/// one pushes, so a full matrix rain stays a swell and never a white-out.
+pub fn Liquid.agitate(mut l: Liquid, delta: [f64], rows: u64, cols: u64) {
+    let total: f64 = 0.0
+    let i: u64 = 0
+    while i < delta.len() {
+        total += std.f64.abs(delta[i])
+        i += 1
+    }
+    let cells: f64 = (rows * cols).to_f64()
+    let activity: f64 = if cells > 0.0 { total / cells } else { 0.0 }
+    l.crowd = l.crowd * 0.85 + activity * 0.15
+    if total <= 0.0 {
+        return
+    }
+    let gain: f64 = KICK_BASE / (1.0 + l.crowd / KICK_CROWD)
+    let stride: u64 = l.stride
+    let w: u64 = l.w
+    let h: u64 = l.h
+    for push in mut l.force {
+        push = 0.0
+    }
+    // each cell row covers two pixel rows
+    for r in 0..rows {
+        for c in 0..cols {
+            let d: f64 = delta[r * cols + c]
+            if d != 0.0 {
+                l.force[(2 * r + 1) * stride + c + 1] = d
+                l.force[(2 * r + 2) * stride + c + 1] = d
+            }
+        }
+    }
+    let wi: i64 = w.to_i64()
+    let hi: i64 = h.to_i64()
+    // horizontal blur: force -> blur
+    for y in 1..(h + 1) {
+        let row: u64 = y * stride
+        for x in 1..(w + 1) {
+            let acc: f64 = 0.0
+            let k: i64 = 0 - FORCE_RADIUS
+            while k <= FORCE_RADIUS {
+                let xs: i64 = x.to_i64() + k
+                let xc: u64 = if xs < 1 { 1 } else { if xs > wi { w } else { xs.to_u64() } }
+                acc += l.taps[(k + FORCE_RADIUS).to_u64()] * l.force[row + xc]
+                k += 1
+            }
+            l.blur[row + x] = acc
+        }
+    }
+    // vertical blur: blur -> velocity
+    for y in 1..(h + 1) {
+        for x in 1..(w + 1) {
+            let acc: f64 = 0.0
+            let k: i64 = 0 - FORCE_RADIUS
+            while k <= FORCE_RADIUS {
+                let ys: i64 = y.to_i64() + k
+                let yc: u64 = if ys < 1 { 1 } else { if ys > hi { h } else { ys.to_u64() } }
+                acc += l.taps[(k + FORCE_RADIUS).to_u64()] * l.blur[yc * stride + x]
+                k += 1
+            }
+            l.vel[y * stride + x] += gain * acc
+        }
+    }
+}
+
+/// Mirror the interior edge into the border so waves reflect off the walls.
+priv fn Liquid.mirror(mut l: Liquid) {
+    let stride: u64 = l.stride
+    let w: u64 = l.w
+    let h: u64 = l.h
+    for y in 1..(h + 1) {
+        let row: u64 = y * stride
+        l.height[row] = l.height[row + 1]
+        l.height[row + w + 1] = l.height[row + w]
+        l.vel[row] = l.vel[row + 1]
+        l.vel[row + w + 1] = l.vel[row + w]
+    }
+    let last: u64 = (h + 1) * stride
+    for x in 0..stride {
+        l.height[x] = l.height[stride + x]
+        l.height[last + x] = l.height[h * stride + x]
+        l.vel[x] = l.vel[stride + x]
+        l.vel[last + x] = l.vel[h * stride + x]
+    }
+}
+
+/// One tick of the damped, viscous wave equation:
+/// `v += c2 * lap(h) + visc * lap(v); v *= damp; h += v`.
+///
+/// The pool is a closed basin, so its volume is conserved: whatever a splash
+/// pushes up is taken from the rest of the surface (the mean velocity is
+/// removed every tick). Without that, sustained one-sided forcing would raise
+/// the whole level instead of making waves.
+pub fn Liquid.step(mut l: Liquid) {
+    let stride: u64 = l.stride
+    let w: u64 = l.w
+    let h: u64 = l.h
+    l.mirror()
+    let sum_v: f64 = 0.0
+    for y in 1..(h + 1) {
+        let row: u64 = y * stride
+        for x in 1..(w + 1) {
+            let i: u64 = row + x
+            let hc: f64 = l.height[i]
+            let vc: f64 = l.vel[i]
+            let lap_h: f64 = l.height[i - 1] + l.height[i + 1] + l.height[i - stride] + l.height[i + stride] - 4.0 * hc
+            let lap_v: f64 = l.vel[i - 1] + l.vel[i + 1] + l.vel[i - stride] + l.vel[i + stride] - 4.0 * vc
+            let nv: f64 = (vc + WAVE_C2 * lap_h + VISCOSITY * lap_v) * VEL_DAMP
+            l.next[i] = nv
+            sum_v += nv
+        }
+    }
+    let mean_v: f64 = sum_v / (w * h).to_f64()
+    for y in 1..(h + 1) {
+        let row: u64 = y * stride
+        for x in 1..(w + 1) {
+            let i: u64 = row + x
+            let nv: f64 = l.next[i] - mean_v
+            l.vel[i] = nv
+            l.height[i] = (l.height[i] + nv) * HEIGHT_DAMP
+        }
+    }
+    l.mirror()
+    l.tick += 1
+}
+
+/// Faint rain plus an occasional drip: the pool is never quite dead.
+pub fn Liquid.ambient(mut l: Liquid) {
+    for _s in 0..AMBIENT_SPLASHES {
+        let x: f64 = l.rand() * l.w.to_f64()
+        let y: f64 = l.rand() * l.h.to_f64()
+        let amp: f64 = AMBIENT_AMP * (0.5 + l.rand())
+        l.splash(x, y, amp, AMBIENT_SIGMA)
+    }
+    if l.tick >= l.next_drip {
+        let x: f64 = l.rand() * l.w.to_f64()
+        let y: f64 = l.rand() * l.h.to_f64()
+        l.splash(x, y, DRIP_AMP, DRIP_SIGMA)
+        l.next_drip = l.tick + DRIP_MIN + (l.rand() * DRIP_SPAN.to_f64()).to_u64()
+    }
+}
+
+/// A slope after the gain, saturated and squashed toward flat when faint.
+priv fn slope_response(u: f64) -> f64 {
+    let a: f64 = std.f64.abs(u) * SHADE_SOFT
+    std.f64.tanh(u) * (if a < 1.0 { a } else { 1.0 })
+}
+
+/// Shade the surface into `out` (`w * h` packed `0xRRGGBB`, row-major, no
+/// border). Waves bend the surface normal: slopes facing the light brighten
+/// toward arterial red, slopes facing away sink into clotted black, and the
+/// steepest lit slopes carry a wet glint. Everything folds into one tone that
+/// is quantized to `RAMP_STEPS` palette entries (with a little hysteresis), so
+/// neighbouring pixels share exact colors and a calm surface stays put.
+/// `alpha` dims the whole pool (the drain at the end of a stream).
+pub fn Liquid.shade(mut l: Liquid, alpha: f64, mut out: Vec<u32>) {
+    out.clear()
+    let stride: u64 = l.stride
+    let flat_diffuse: f64 = LIGHT_Z
+    let glint_span: f64 = 1.0 - HALF_Z
+    let top: f64 = (RAMP_STEPS - 1).to_f64()
+    for y in 0..l.h {
+        for x in 0..l.w {
+            let i: u64 = (y + 1) * stride + x + 1
+            let gx: f64 = (l.height[i + 1] - l.height[i - 1]) * 0.5
+            let gy: f64 = (l.height[i + stride] - l.height[i - stride]) * 0.5
+            let nx: f64 = 0.0 - SHADE_TILT * slope_response(SHADE_SLOPE * gx)
+            let ny: f64 = 0.0 - SHADE_TILT * slope_response(SHADE_SLOPE * gy)
+            let inv: f64 = 1.0 / std.f64.sqrt(nx * nx + ny * ny + 1.0)
+            let diffuse: f64 = std.f64.max(0.0, (nx * LIGHT_X + ny * LIGHT_Y + LIGHT_Z) * inv) / flat_diffuse
+            let toward: f64 = std.f64.max(0.0, (nx * HALF_X + ny * HALF_Y + HALF_Z) * inv)
+            let glint_lin: f64 = std.f64.clamp((toward - HALF_Z) / glint_span, 0.0, 1.0)
+            let glint: f64 = glint_lin * glint_lin * glint_lin
+            let hh: f64 = l.height[i]
+            let at: u64 = y * l.w + x
+            let tone: f64 = 0.5 + SHADE_TONE * (diffuse - 1.0) + SHADE_HEIGHT * std.f64.tanh(hh * SHADE_HEIGHT_SCALE) + SHADE_GLINT * glint - l.vignette[at]
+            let want: f64 = std.f64.clamp(tone, 0.0, 1.0) * top
+            let had: u64 = l.hold[at].to_u64()
+            let step: u64 = if std.f64.abs(want - had.to_f64()) < SHADE_HOLD { had } else { (want + 0.5).to_u64() }
+            l.hold[at] = step.to_u8()
+            let c: u32 = l.ramp[step]
+            out.push(if alpha < 1.0 { scale_rgb(c, std.f64.max(alpha, 0.0)) } else { c })
+        }
+    }
+}

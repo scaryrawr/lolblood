@@ -1,176 +1,322 @@
 namespace lolblood
 
-test "indexed colors resolve" {
-    assert indexed_to_rgb(0) == 0x000000
-    assert indexed_to_rgb(2) == 0x00CD00
-    assert indexed_to_rgb(9) == 0xFF0000
-    assert indexed_to_rgb(16) == 0x000000
-    assert indexed_to_rgb(231) == 0xFFFFFF
-    assert indexed_to_rgb(232) == 0x080808
-    assert indexed_to_rgb(255) == 0xEEEEEE
-}
-
-test "utf8 encoding" {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    push_cp(mut b, 0x263A)
-    push_cp(mut b, 65)
-    let v: [u8] = b.view_of()
-    assert v.len() == 4
-    assert v[0] == 0xE2
-    assert v[1] == 0x98
-    assert v[2] == 0xBA
-    assert v[3] == 65
-}
-
-priv fn render_fixture() -> (Renderer, Vec<CellSample>, Vec<f64>) {
-    let r: Renderer = Renderer.new(1, 10)
-    let samples: Vec<CellSample> = Vec.new()
-    let i: u64 = 0
-    while i < 10 {
-        let cp: u32 = if i < 4 { 65 } else { 0 }
-        samples.push(CellSample { cp: cp, width: 1, fg: FG_DEFAULT, bg: FG_DEFAULT, attrs: 0 })
-        i += 1
+priv fn pool(rows: u64, cols: u64, seed: u64) -> Vec<u32> {
+    let n: u64 = cols * rows * 2
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k: u64 = i + seed
+        out.push(pack_rgb(((k * 5) % 150).to_u32() + 20, ((k * 3) % 30).to_u32(), ((k * 7) % 25).to_u32()))
     }
-    let intensity: Vec<f64> = Vec.new()
-    let j: u64 = 0
-    while j < 10 {
-        let v: f64 = if j >= 5 { 0.5 } else { 0.0 }
-        intensity.push(v)
-        j += 1
-    }
-    (r, samples, intensity)
+    out
 }
 
-test "render preserves glyphs and paints ripples into whitespace" {
-    let (r, samples, intensity): (Renderer, Vec<CellSample>, Vec<f64>) = render_fixture()
-    let modes: vt.Modes = vt.Modes.default()
+priv fn plain(cp: u32) -> CellSample {
+    CellSample { cp: cp, width: 1, fg: DEFAULT_COLOR, bg: DEFAULT_COLOR, attrs: 0 }
+}
+
+priv fn term(rows: u64, cols: u64) -> vt.Terminal {
+    vt.Terminal.new(rows, cols)
+}
+
+/// Replay `bytes` into a fresh VT and check every cell against what the
+/// renderer meant to draw.
+priv fn matches_screen(bytes: [u8], samples: [CellSample], pixels: [u32], flat: bool, rows: u64, cols: u64) -> bool {
+    let replay: vt.Terminal = term(rows, cols)
+    replay.feed(bytes)
+    let got: Vec<CellSample> = sample_frame(replay, rows, cols)
+    let ok: bool = true
+    for row in 0..rows {
+        for col in 0..cols {
+            let i: u64 = row * cols + col
+            let want: Target = target_for(samples[i], pixels[2 * row * cols + col], pixels[(2 * row + 1) * cols + col], flat)
+            let have: CellSample = got[i]
+            if want.kind == KIND_POOL {
+                ok = ok && have.cp == HALF_BLOCK && have.fg == want.fg && have.bg == want.bg
+            } else if want.kind == KIND_FLAT {
+                ok = ok && have.cp == 0 && have.bg == want.bg
+            } else if want.kind == KIND_GLYPH {
+                ok = ok && have.cp == want.cp && have.fg == want.fg && have.bg == want.bg && have.attrs == want.attrs && have.width == samples[i].width
+            } else if want.kind == KIND_SKIP {
+                ok = ok && have.width == 0
+            }
+        }
+    }
+    ok
+}
+
+test "open water is two liquid pixels per cell; glyphs keep their text and gain bone" {
+    let water: Target = target_for(plain(0), 0x300808, 0x100404, false)
+    assert water.kind == KIND_POOL
+    assert water.cp == HALF_BLOCK
+    assert water.fg == 0x300808
+    assert water.bg == 0x100404
+    let flat: Target = target_for(plain(0), 0x300808, 0x100404, true)
+    assert flat.kind == KIND_FLAT
+    assert flat.cp == 0x20
+    assert flat.bg == mix_rgb(0x300808, 0x100404, 0.5)
+    let g: Target = target_for(plain(0x41), 0x300808, 0x100404, false)
+    assert g.kind == KIND_GLYPH
+    assert g.cp == 0x41
+    assert g.fg == BONE
+    // the cell behind the glyph is slightly darker than the water around it
+    assert red_of(g.bg) < red_of(flat.bg)
+    let tail: Target = target_for(CellSample { cp: 0, width: 0, fg: DEFAULT_COLOR, bg: DEFAULT_COLOR, attrs: 0 }, 0, 0, false)
+    assert tail.kind == KIND_SKIP
+}
+
+test "colors from the source survive; unreadable ones are lifted; explicit backgrounds blend" {
+    let green: CellSample = CellSample { cp: 0x58, width: 1, fg: 0x00CD00, bg: DEFAULT_COLOR, attrs: ATTR_BOLD }
+    let g: Target = target_for(green, 0x300808, 0x300808, false)
+    assert g.fg == 0x00CD00
+    assert g.attrs == ATTR_BOLD
+    let black: CellSample = CellSample { cp: 0x58, width: 1, fg: 0x000000, bg: DEFAULT_COLOR, attrs: 0 }
+    assert red_of(target_for(black, 0x300808, 0x300808, false).fg) > 100
+    let panel: CellSample = CellSample { cp: 0, width: 1, fg: DEFAULT_COLOR, bg: 0x0000FF, attrs: 0 }
+    let p: Target = target_for(panel, 0x300808, 0x300808, false)
+    assert p.kind == KIND_FLAT
+    // mostly the panel's blue, with a little blood through it
+    assert blue_of(p.bg) > 150
+    assert red_of(p.bg) > 0x30 / 4
+}
+
+test "drift is ranked below 255; real changes and glyph changes are always 255" {
+    let a: Target = target_for(plain(0), 0x300808, 0x100404, false)
+    let near: Target = target_for(plain(0), 0x320808, 0x100504, false)
+    let far: Target = target_for(plain(0), 0x500808, 0x100404, false)
+    assert target_error(a, near) <= 3
+    assert target_error(a, far) > 3
+    assert target_error(a, far) < 255
+    assert target_error(unknown_target(), a) == 255
+    let x: Target = target_for(plain(0x41), 0x300808, 0x100404, false)
+    let y: Target = target_for(plain(0x42), 0x300808, 0x100404, false)
+    assert target_error(x, x) == 0
+    assert target_error(x, y) == 255
+}
+
+test "a first frame paints every cell exactly as intended" {
+    let rows: u64 = 4
+    let cols: u64 = 12
+    let r: Renderer = Renderer.new(rows, cols, false, 0)
+    let samples: Vec<CellSample> = blank_samples(rows, cols)
+    samples[1 * 12 + 3] = plain(0x48)
+    samples[1 * 12 + 4] = plain(0x69)
+    samples[2 * 12 + 11] = CellSample { cp: 0x21, width: 1, fg: 0xFF8800, bg: DEFAULT_COLOR, attrs: ATTR_BOLD | ATTR_UNDERLINE }
+    let px: Vec<u32> = pool(rows, cols, 0)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    Renderer.render_frame(mut r, samples, intensity, modes, mut out)
+    let wrote: u64 = r.render(samples, px, Map.new(), mut out)
+    assert wrote == rows * cols
+    assert matches_screen(out.view_of(), samples, px, false, rows, cols)
     let text: str = std.text.from_utf8_slice(out.view_of())?
-    assert text.contains("\x1b[?2026h")
-    assert text.contains("\x1b[2J")
-    // glyph run: cursor position immediately followed by the text, no SGR
-    // (content cells carry zero intensity in this fixture, so no tint)
-    assert text.contains("\x1b[1;1HAAAA")
-    // ripple background exists, painted after the glyph run
-    assert text.contains("48;2;")
-    let glyph_at: u64 = text.find("AAAA") catch { std.NotFound { .. } => 0 }
-    let ripple_at: u64 = text.find("48;2;") catch { std.NotFound { .. } => 0 }
-    assert ripple_at > glyph_at
+    assert text.starts_with("\x1b[?2026h")
+    assert text.ends_with("\x1b[?2026l")
+}
+
+test "an unchanged frame writes nothing; only moved cells are rewritten" {
+    let rows: u64 = 3
+    let cols: u64 = 10
+    let r: Renderer = Renderer.new(rows, cols, false, 3)
+    let samples: Vec<CellSample> = blank_samples(rows, cols)
+    let px: Vec<u32> = pool(rows, cols, 0)
+    let first: std.bytes.Bytes = std.bytes.Bytes.new()
+    r.render(samples, px, Map.new(), mut first)
+    let again: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert r.render(samples, px, Map.new(), mut again) == 0
+    assert again.len() == 0
+    // a glyph lands on one cell: exactly that cell is rewritten
+    samples[1 * 10 + 4] = plain(0x40)
+    let next: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert r.render(samples, px, Map.new(), mut next) == 1
+    let text: str = std.text.from_utf8_slice(next.view_of())?
+    assert text.contains("\x1b[2;5H")
+    assert text.contains("@")
     assert text.contains("\x1b[?2026l")
 }
 
-test "ripples tint content backgrounds, glyphs and fg untouched" {
-    // one row: "AB" then blanks; ripple intensity high across ALL cells
-    let r: Renderer = Renderer.new(1, 6)
-    let samples: Vec<CellSample> = Vec.new()
-    let cps: Vec<u32> = Vec.new()
-    cps.push(65) // A
-    cps.push(66) // B
-    cps.push(0)
-    cps.push(0)
-    cps.push(0)
-    cps.push(0)
-    let ci: u64 = 0
-    while ci < 6 {
-        samples.push(CellSample { cp: cps[ci], width: 1, fg: FG_DEFAULT, bg: FG_DEFAULT, attrs: 0 })
-        ci += 1
+test "the diff stream reproduces a changing screen on a fresh terminal" {
+    let rows: u64 = 5
+    let cols: u64 = 16
+    let r: Renderer = Renderer.new(rows, cols, false, 0)
+    let live: vt.Terminal = term(rows, cols)
+    for step in 0..6 {
+        // a few glyphs wander, the water ripples a little
+        let s: Vec<CellSample> = blank_samples(rows, cols)
+        for k in 0..4 {
+            let c: u64 = (step * 2 + k * 3) % cols
+            let row: u64 = (step + k) % rows
+            s[row * cols + c] = plain(0x41 + k.to_u32())
+        }
+        let px: Vec<u32> = pool(rows, cols, step * 11)
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        r.render(s, px, Map.new(), mut out)
+        live.feed(out.view_of())
+        // replaying every step's bytes in order matches the latest intent
+        let got: Vec<CellSample> = sample_frame(live, rows, cols)
+        for i in 0..(rows * cols) {
+            let want: Target = target_for(s[i], px[2 * (i / cols) * cols + i % cols], px[(2 * (i / cols) + 1) * cols + i % cols], false)
+            if want.kind == KIND_GLYPH {
+                assert got[i].cp == want.cp
+            } else {
+                assert got[i].cp == HALF_BLOCK
+                assert got[i].fg == want.fg
+                assert got[i].bg == want.bg
+            }
+        }
     }
-    let intensity: Vec<f64> = Vec.new()
-    let ii: u64 = 0
-    while ii < 6 {
-        intensity.push(0.9)
-        ii += 1
-    }
-    let modes: vt.Modes = vt.Modes.default()
+}
+
+test "pen changes are minimal and attributes reset cleanly" {
+    let r: Renderer = Renderer.new(1, 6, false, 0)
+    let samples: Vec<CellSample> = blank_samples(1, 6)
+    samples[0] = CellSample { cp: 0x42, width: 1, fg: 0x00CD00, bg: DEFAULT_COLOR, attrs: ATTR_BOLD }
+    samples[1] = CellSample { cp: 0x43, width: 1, fg: 0x00CD00, bg: DEFAULT_COLOR, attrs: ATTR_BOLD }
+    let px: Vec<u32> = pool(1, 6, 0)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    Renderer.render_frame(mut r, samples, intensity, modes, mut out)
+    r.render(samples, px, Map.new(), mut out)
     let text: str = std.text.from_utf8_slice(out.view_of())?
-    // glyphs still emitted verbatim, and a background is painted over them
-    assert text.contains("AB")
-    assert text.contains("48;2;")
-    // foreground is never painted: no fg SGR (38;2;) is ever emitted
-    assert !text.contains("38;2;")
+    // two neighbouring bold green glyphs: the second only moves the background
+    let b_at: u64 = text.find("B")?
+    let c_at: u64 = text.find("C")?
+    let between: str = text[b_at + 1..c_at]
+    assert between.starts_with("\x1b[48;2;")
+    assert !between.contains("38;2;")
+    assert !between.contains("\x1b[0")
+    // the water after bold text needs the attribute reset
+    assert text.contains("\x1b[0;")
+    assert matches_screen(out.view_of(), samples, px, false, 1, 6)
+    let replay: vt.Terminal = term(1, 6)
+    replay.feed(out.view_of())
+    let st: vt.Style = replay.style_at(0, 2)
+    assert st.has_attr(vt.ATTR_BOLD) == false
+    assert replay.style_at(0, 1).has_attr(vt.ATTR_BOLD)
 }
 
-test "blend_bg mixes ripple red into an explicit background" {
-    let base: u32 = 0x102030
-    let ripple: u32 = ripple_packed(1.0) // hot red, ~0xFF2216
-    // t=0 keeps base, t=1 takes ripple, mid is strictly between per channel
-    assert blend_bg(base, ripple, 0.0) == base
-    assert blend_bg(base, ripple, 1.0) == ripple
-    let mid: u32 = blend_bg(base, ripple, 0.5)
-    let br: u32 = (base >> 16) & 0xFF
-    let rr: u32 = (ripple >> 16) & 0xFF
-    let mr: u32 = (mid >> 16) & 0xFF
-    assert mr > br && mr < rr
-    // out-of-range t clamps
-    assert blend_bg(base, ripple, 5.0) == ripple
-    assert blend_bg(base, ripple, -1.0) == base
-}
-
-test "second identical frame renders only sync markers" {
-    let (r, samples, intensity): (Renderer, Vec<CellSample>, Vec<f64>) = render_fixture()
-    let modes: vt.Modes = vt.Modes.default()
+test "wide glyphs take two columns and the cursor math stays in step" {
+    let rows: u64 = 2
+    let cols: u64 = 8
+    let r: Renderer = Renderer.new(rows, cols, false, 0)
+    let samples: Vec<CellSample> = blank_samples(rows, cols)
+    samples[2] = CellSample { cp: 0x30A2, width: 2, fg: DEFAULT_COLOR, bg: DEFAULT_COLOR, attrs: 0 }
+    samples[3] = CellSample { cp: 0, width: 0, fg: DEFAULT_COLOR, bg: DEFAULT_COLOR, attrs: 0 }
+    samples[4] = plain(0x7A)
+    let px: Vec<u32> = pool(rows, cols, 5)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    Renderer.render_frame(mut r, samples, intensity, modes, mut out)
-    let first_len: u64 = out.len()
-    Renderer.render_frame(mut r, samples, intensity, modes, mut out)
-    let added: u64 = out.len() - first_len
-    assert added == 16
+    let wrote: u64 = r.render(samples, px, Map.new(), mut out)
+    // the tail cell is never written on its own
+    assert wrote == rows * cols - 1
+    assert matches_screen(out.view_of(), samples, px, false, rows, cols)
 }
 
-test "multi-row diff does not leak styles across rows" {
-    let r: Renderer = Renderer.new(2, 6)
-    let samples: Vec<CellSample> = Vec.new()
-    // row 0: blank; row 1: content at cols 1-3
-    let i: u64 = 0
-    while i < 12 {
-        let idx: u64 = i % 6
-        let cp: u32 = if i >= 6 && idx >= 1 && idx <= 3 { 65 } else { 0 }
-        samples.push(CellSample { cp: cp, width: 1, fg: FG_DEFAULT, bg: FG_DEFAULT, attrs: 0 })
-        i += 1
-    }
-    let intensity: Vec<f64> = Vec.new()
-    let j: u64 = 0
-    while j < 12 {
-        // strong ripple across row 0 only
-        let v: f64 = if j < 6 { 0.8 } else { 0.0 }
-        intensity.push(v)
-        j += 1
-    }
-    let modes: vt.Modes = vt.Modes.default()
+test "grapheme clusters are drawn whole and the rest of the row stays in place" {
+    let rows: u64 = 2
+    let cols: u64 = 12
+    let source: vt.Terminal = term(rows, cols)
+    // a wide emoji with VS16, a flag, and an e with a combining accent
+    source.feed(std.bytes.of_str("A\u{2764}\u{FE0F}BC\u{1F1FA}\u{1F1F8}D\r\ncafe\u{301}!"))
+    let samples: Vec<CellSample> = sample_frame(source, rows, cols)
+    let graphemes: Map<u32, str> = sample_graphemes(source, samples, cols)
+    assert graphemes.len() == 3
+    let r: Renderer = Renderer.new(rows, cols, false, 0)
+    let px: Vec<u32> = pool(rows, cols, 2)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    Renderer.render_frame(mut r, samples, intensity, modes, mut out)
+    r.render(samples, px, graphemes, mut out)
+    assert matches_screen(out.view_of(), samples, px, false, rows, cols)
+    let replay: vt.Terminal = term(rows, cols)
+    replay.feed(out.view_of())
+    assert replay.row_text(0).starts_with("A\u{2764}\u{FE0F}BC\u{1F1FA}\u{1F1F8}D")
+    assert replay.row_text(1).starts_with("cafe\u{301}!")
+    // a terminal that measures a cluster differently cannot shift what
+    // follows: the next cell is placed absolutely
     let text: str = std.text.from_utf8_slice(out.view_of())?
-    // row 0 paints its ripple run...
-    assert text.contains("\x1b[1;1H\x1b[0;48;2;")
-    // ...and row 1's content run resets to the default style (never inherits
-    // row 0's ripple background through a flat-index mix-up)
-    assert text.contains("\x1b[2;2H\x1b[0mAAA")
+    assert text.contains("\u{2764}\u{FE0F}\x1b[1;4H")
 }
 
-test "mode pass-through and finish restore" {
-    let r: Renderer = Renderer.new(1, 4)
+test "an underline on a painted blank is drawn in the text color" {
+    let r: Renderer = Renderer.new(1, 4, false, 0)
     let samples: Vec<CellSample> = blank_samples(1, 4)
-    let intensity: Vec<f64> = Vec.new()
-    let i: u64 = 0
-    while i < 4 {
-        intensity.push(0.0)
-        i += 1
-    }
-    let hidden: vt.Modes = vt.Modes.default()
-    hidden.cursor_visible = false
-    let alt: vt.Modes = vt.Modes.default()
-    alt.screen = vt.ActiveScreen.Alternate
+    samples[0] = CellSample { cp: 0x41, width: 1, fg: 0x00CD00, bg: DEFAULT_COLOR, attrs: 0 }
+    samples[1] = CellSample { cp: 0, width: 1, fg: 0xEE2222, bg: 0x0000FF, attrs: ATTR_UNDERLINE }
+    let px: Vec<u32> = pool(1, 4, 0)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    Renderer.render_frame(mut r, samples, intensity, hidden, mut out)
-    Renderer.render_frame(mut r, samples, intensity, alt, mut out)
-    let mid: str = std.text.from_utf8_slice(out.view_of())?
-    assert mid.contains("\x1b[?25l")
-    assert mid.contains("\x1b[?1049h")
-    Renderer.finish(mut r, mut out)
+    r.render(samples, px, Map.new(), mut out)
+    let replay: vt.Terminal = term(1, 4)
+    replay.feed(out.view_of())
+    let got: Vec<CellSample> = sample_frame(replay, 1, 4)
+    assert got[1].fg == 0xEE2222
+    assert (got[1].attrs & ATTR_UNDERLINE) != 0
+    // the line color changing is a real change, not drift
+    let had: Target = target_for(samples[1], px[1], px[5], false)
+    samples[1] = CellSample { cp: 0, width: 1, fg: 0x22EE22, bg: 0x0000FF, attrs: ATTR_UNDERLINE }
+    assert target_error(had, target_for(samples[1], px[1], px[5], false)) == 255
+}
+
+test "the last column does not leave the cursor in an unknown place" {
+    let rows: u64 = 3
+    let cols: u64 = 5
+    let r: Renderer = Renderer.new(rows, cols, false, 0)
+    let samples: Vec<CellSample> = blank_samples(rows, cols)
+    samples[1 * 5 + 4] = plain(0x51)
+    samples[2 * 5 + 0] = plain(0x52)
+    let px: Vec<u32> = pool(rows, cols, 9)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    r.render(samples, px, Map.new(), mut out)
+    assert matches_screen(out.view_of(), samples, px, false, rows, cols)
+    // painting only the last column then the first of the next row stays right
+    samples[1 * 5 + 4] = plain(0x53)
+    samples[2 * 5 + 0] = plain(0x54)
+    let next: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert r.render(samples, px, Map.new(), mut next) == 2
+    let replay: vt.Terminal = term(rows, cols)
+    replay.feed(out.view_of())
+    replay.feed(next.view_of())
+    let got: Vec<CellSample> = sample_frame(replay, rows, cols)
+    assert got[1 * 5 + 4].cp == 0x53
+    assert got[2 * 5 + 0].cp == 0x54
+}
+
+test "flat mode paints one color per cell and no half blocks" {
+    let r: Renderer = Renderer.new(2, 4, true, 0)
+    let samples: Vec<CellSample> = blank_samples(2, 4)
+    let px: Vec<u32> = pool(2, 4, 3)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    r.render(samples, px, Map.new(), mut out)
     let text: str = std.text.from_utf8_slice(out.view_of())?
-    assert text.contains("\x1b[?25h")
-    assert text.contains("\x1b[?1049l")
+    assert !text.contains("\u{2580}")
+    assert matches_screen(out.view_of(), samples, px, true, 2, 4)
+}
+
+test "stormy water is redrawn worst-first within the budget; the rest wait their turn" {
+    let rows: u64 = 2
+    let cols: u64 = 10
+    let r: Renderer = Renderer.new(rows, cols, false, 2)
+    r.budget = 4
+    let samples: Vec<CellSample> = blank_samples(rows, cols)
+    let calm: Vec<u32> = Vec.new()
+    for _p in 0..(rows * cols * 2) {
+        calm.push(0x300808)
+    }
+    let first: std.bytes.Bytes = std.bytes.Bytes.new()
+    r.render(samples, calm, Map.new(), mut first)
+    // every pixel drifts, column x by 4 + 3x levels in red
+    let drifted: Vec<u32> = Vec.new()
+    for y in 0..(rows * 2) {
+        for x in 0..cols {
+            drifted.push(pack_rgb(0x30 + 4 + 3 * x.to_u32(), 0x08, 0x08))
+        }
+    }
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert r.render(samples, drifted, Map.new(), mut a) == 4
+    // the four written cells are the farthest-drifted: the right-hand columns
+    let replay: vt.Terminal = term(rows, cols)
+    replay.feed(first.view_of())
+    replay.feed(a.view_of())
+    let got: Vec<CellSample> = sample_frame(replay, rows, cols)
+    assert got[9].fg == drifted[9]
+    assert got[0].fg == calm[0]
+    // later frames finish the job: the error never goes away until it is drawn
+    let total: u64 = 4
+    for _more in 0..10 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        total += r.render(samples, drifted, Map.new(), mut b)
+    }
+    assert total == rows * cols
 }

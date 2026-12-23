@@ -1,0 +1,30 @@
+namespace lolblood
+
+test "indexed colors resolve through the standard palette, cube and gray ramp" {
+    assert indexed_to_rgb(0) == 0x000000
+    assert indexed_to_rgb(2) == 0x00CD00
+    assert indexed_to_rgb(9) == 0xFF0000
+    assert indexed_to_rgb(16) == 0x000000
+    assert indexed_to_rgb(196) == 0xFF0000
+    assert indexed_to_rgb(231) == 0xFFFFFF
+    assert indexed_to_rgb(232) == 0x080808
+    assert indexed_to_rgb(255) == 0xEEEEEE
+}
+
+test "mixing and distance work per channel and clamp the blend" {
+    assert mix_rgb(0x102030, 0xF0E0D0, 0.0) == 0x102030
+    assert mix_rgb(0x102030, 0xF0E0D0, 1.0) == 0xF0E0D0
+    assert mix_rgb(0x102030, 0xF0E0D0, 5.0) == 0xF0E0D0
+    assert mix_rgb(0x000000, 0xFEFEFE, 0.5) == 0x7E7E7E
+    assert color_drift(0x102030, 0x102030) == 0
+    // the same absolute step is a bigger change in the dark than in the light
+    assert color_drift(0x0A0000, 0x0E0000) > color_drift(0xC80000, 0xCC0000)
+    // about four units per step of the palette
+    let ramp: Vec<u32> = blood_ramp()
+    assert color_drift(ramp[20], ramp[21]) >= 2
+    assert color_drift(ramp[20], ramp[21]) <= 6
+    assert color_drift(ramp[50], ramp[51]) >= 2
+    assert color_drift(ramp[50], ramp[51]) <= 6
+    assert scale_rgb(0x808080, 0.5) == 0x404040
+    assert scale_rgb(0xF0F0F0, 2.0) == 0xFFFFFF
+}

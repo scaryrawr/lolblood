@@ -1,0 +1,126 @@
+namespace lolblood
+
+/// One sampled viewport cell for a frame.
+///
+/// `cp` is the normalized codepoint (0 for whitespace: an empty cell or a
+/// space, and for the tail cell of a wide character). `width` is 0 for wide
+/// tails (covered by their head), 1 for narrow cells and 2 for wide heads.
+/// `fg`/`bg` are packed `0xRRGGBB` with `DEFAULT_COLOR` marking the terminal
+/// default; `attrs` packs the SGR attribute bits this tool re-emits.
+@derive(Copy, Eq, Show)
+pub struct CellSample {
+    pub cp: u32,
+    pub width: u8,
+    pub fg: u32,
+    pub bg: u32,
+    pub attrs: u16,
+}
+
+/// Text drawn "reverse video" on a default background sits on a bone block;
+/// this is the dark blood the glyph itself is cut out in.
+pub const INK_ON_BONE: u32 = 0x1A0306
+
+/// A sampled `cp` at or above this is a grapheme cluster (an emoji with a
+/// variation selector, a flag, a letter with combining marks) rather than one
+/// codepoint: the low bits are a hash of its text, so the same cluster has the
+/// same value on every terminal that holds it.
+pub const GRAPHEME_BASE: u32 = 0x80000000
+
+/// The `cp` a grapheme cluster samples as (FNV-1a of its UTF-8).
+pub fn grapheme_id(text: str) -> u32 {
+    let h: u32 = 0x811C9DC5
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u32()).wrapping_mul(0x01000193)
+    }
+    GRAPHEME_BASE | (h & 0x7FFFFFFF)
+}
+
+/// The text of every grapheme cluster in `samples` (taken from `t`, the
+/// terminal they were sampled from), keyed by its `cp`.
+pub fn sample_graphemes(t: vt.Terminal, samples: [CellSample], cols: u64) -> Map<u32, str> {
+    let found: Map<u32, str> = Map.new()
+    for i in 0..samples.len() {
+        let cp: u32 = samples[i].cp
+        if cp >= GRAPHEME_BASE && !found.contains(cp) {
+            found.insert(cp, t.grapheme_at(i / cols, i % cols))
+        }
+    }
+    found
+}
+
+pub fn blank_sample() -> CellSample {
+    CellSample { cp: 0, width: 1, fg: DEFAULT_COLOR, bg: DEFAULT_COLOR, attrs: 0 }
+}
+
+/// All-blank sample grid matching the terminal geometry.
+pub fn blank_samples(rows: u64, cols: u64) -> Vec<CellSample> {
+    let n: u64 = rows * cols
+    let out: Vec<CellSample> = Vec.with_capacity(n)
+    for _blank in 0..n {
+        out.push(blank_sample())
+    }
+    out
+}
+
+/// Reverse video swapped out of the attribute bits: the cell's colors are
+/// exchanged, with the terminal defaults mapped onto the bone/ink pair so a
+/// highlighted bar stays a bright block with dark text.
+pub fn resolve_reverse(s: CellSample) -> CellSample {
+    if (s.attrs & ATTR_REVERSE) == 0 {
+        return s
+    }
+    let fg: u32 = if s.bg == DEFAULT_COLOR { INK_ON_BONE } else { s.bg }
+    let bg: u32 = if s.fg == DEFAULT_COLOR { BONE } else { s.fg }
+    CellSample { cp: s.cp, width: s.width, fg: fg, bg: bg, attrs: s.attrs & ~ATTR_REVERSE }
+}
+
+/// Snapshot the active VT viewport into normalized cell samples.
+pub fn sample_frame(t: vt.Terminal, rows: u64, cols: u64) -> Vec<CellSample> {
+    let n: u64 = rows * cols
+    let out: Vec<CellSample> = Vec.with_capacity(n)
+    for r in 0..rows {
+        for c in 0..cols {
+            let cell: vt.Cell = t.cell(r, c)
+            let st: vt.Style = t.style_at(r, c)
+            let w: vt.CellWidth = vt.Cell.width(cell)
+            let empty: bool = vt.Cell.is_empty(cell)
+            let cluster: bool = !empty && vt.Cell.tag(cell) == .Grapheme
+            let cp_raw: u32 = if cluster { grapheme_id(t.grapheme_at(r, c)) } else { vt.Cell.codepoint(cell) }
+            let tail: bool = w is .WideTail
+            let wide: bool = w is .Wide || w is .WideHead
+            let blank: bool = empty || cp_raw == 0x20
+            let cp: u32 = if blank || tail { 0 } else { cp_raw }
+            let width: u8 = if tail { 0 } else { if wide && !blank { 2 } else { 1 } }
+            out.push(resolve_reverse(CellSample { cp: cp, width: width, fg: color_packed(st.fg), bg: color_packed(st.bg), attrs: style_attrs(st) }))
+        }
+    }
+    out
+}
+
+/// How much one cell displaces the liquid: light marks push less than solid
+/// glyphs, an empty cell with a painted background counts as a pale object,
+/// and plain empty cells are open water.
+pub fn occupancy(s: CellSample) -> f64 {
+    if s.width == 0 {
+        1.0
+    } else if s.cp == 0 {
+        if s.bg == DEFAULT_COLOR { 0.0 } else { 0.5 }
+    } else if s.cp == 0x2E || s.cp == 0x2C || s.cp == 0x27 || s.cp == 0x60 || s.cp == 0x3A || s.cp == 0x3B || s.cp == 0x2D || s.cp == 0x5F || s.cp == 0x22 {
+        0.55
+    } else {
+        1.0
+    }
+}
+
+/// Change in occupancy per cell since the previous frame: positive where
+/// something arrived, negative where something left. `prev` shorter than
+/// `cur` (a resize) counts as open water.
+pub fn occupancy_delta(cur: [CellSample], prev: [CellSample], mut out: Vec<f64>) {
+    out.clear()
+    let n: u64 = cur.len()
+    let m: u64 = prev.len()
+    for i in 0..n {
+        let before: f64 = if i < m { occupancy(prev[i]) } else { 0.0 }
+        out.push(occupancy(cur[i]) - before)
+    }
+}

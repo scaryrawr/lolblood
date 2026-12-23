@@ -1,0 +1,35 @@
+namespace lolblood
+
+test "options are parsed and a bad one is reported instead of guessed" {
+    let cli: Cli = parse_args(["--fps", "60", "--speed", "200", "--flat", "--no-pace"])
+    assert cli.error == ""
+    assert cli.opts.fps == 60
+    assert cli.opts.speed == 200
+    assert cli.opts.flat
+    assert !cli.opts.pace
+    assert parse_args(["-h"]).help
+    assert parse_args(["-V"]).version
+    assert parse_args(["--fps", "500"]).error == "--fps needs a number from 5 to 120"
+    assert parse_args(["--fps"]).error == "--fps needs a number from 5 to 120"
+    assert parse_args(["--speed", "fast"]).error != ""
+    assert parse_args(["--rainbow"]).error == "unknown option: --rainbow"
+}
+
+test "a terminal size is kept within what the pool can hold" {
+    let none: Size = clamp_size(Size { rows: 0, cols: 0 })
+    assert none.rows == 1
+    assert none.cols == 1
+    let huge: Size = clamp_size(Size { rows: 100000, cols: 100000 })
+    assert huge.rows == 512
+    assert huge.cols == 1024
+    let usual: Size = clamp_size(Size { rows: 24, cols: 80 })
+    assert usual.rows == 24
+    assert usual.cols == 80
+}
+
+test "a size variable that is not a number is ignored" {
+    assert env_u64(.Some("132")) == 132
+    assert env_u64(.Some("wide")) == 0
+    assert env_u64(.Some("99999999999999999999999")) == 0
+    assert env_u64(.None) == 0
+}

@@ -1,121 +1,107 @@
 namespace lolblood
 
-/// Sentinel packed color marking "terminal default" (fg or bg).
-pub const FG_DEFAULT: u32 = 0xFFFFFFFF
+/// The glyph that carries two liquid pixels in one cell: its foreground paints
+/// the top half, the cell background the bottom half.
+pub const HALF_BLOCK: u32 = 0x2580
 
-/// Pack 0-255 channels into `0xRRGGBB`.
-pub fn pack_rgb(r: u32, g: u32, b: u32) -> u32 {
-    (r << 16) | (g << 8) | b
+/// What a screen cell is known to show.
+pub const KIND_UNKNOWN: u8 = 0
+/// Covered by the head of a wide glyph; never written on its own.
+pub const KIND_SKIP: u8 = 1
+/// Open water drawn as two liquid pixels (`HALF_BLOCK`, fg = top, bg = bottom).
+pub const KIND_POOL: u8 = 2
+/// Open water (or an explicitly painted cell) as one flat background color.
+pub const KIND_FLAT: u8 = 3
+/// A glyph from the source stream.
+pub const KIND_GLYPH: u8 = 4
+
+/// How much liquid shows through a cell that has an explicit background.
+pub const BG_BLEND: f64 = 0.3
+/// The cell behind a glyph is a touch darker than the open water around it,
+/// which keeps text legible on bright crests.
+pub const GLYPH_SHADE: f64 = 0.85
+/// Foreground channels below this peak are lifted toward bone so dark text
+/// (black, deep blue) does not vanish into the blood.
+pub const MIN_INK: u32 = 100
+
+/// What one cell should look like on screen.
+@derive(Copy, Eq)
+pub struct Target {
+    pub kind: u8,
+    pub cp: u32,
+    pub fg: u32,
+    pub bg: u32,
+    pub attrs: u16,
 }
 
-/// Resolve an xterm indexed color (0-255) to `0xRRGGBB` using the standard
-/// 16-color palette, 6x6x6 cube and grayscale ramp.
-pub fn indexed_to_rgb(idx: u8) -> u32 {
-    let i: u64 = idx.to_u64()
-    if i < 16 {
-        if i == 0 {
-            0x000000
-        } else if i == 1 {
-            0xCD0000
-        } else if i == 2 {
-            0x00CD00
-        } else if i == 3 {
-            0xCDCD00
-        } else if i == 4 {
-            0x0000EE
-        } else if i == 5 {
-            0xCD00CD
-        } else if i == 6 {
-            0x00CDCD
-        } else if i == 7 {
-            0xE5E5E5
-        } else if i == 8 {
-            0x7F7F7F
-        } else if i == 9 {
-            0xFF0000
-        } else if i == 10 {
-            0x00FF00
-        } else if i == 11 {
-            0xFFFF00
-        } else if i == 12 {
-            0x5C5CFF
-        } else if i == 13 {
-            0xFF00FF
-        } else if i == 14 {
-            0x00FFFF
-        } else {
-            0xFFFFFF
-        }
-    } else if i < 232 {
-        let v: u64 = i - 16
-        let ri: u64 = v / 36
-        let gi: u64 = (v / 6) % 6
-        let bi: u64 = v % 6
-        let rr: u32 = if ri == 0 { 0 } else { (95 + 40 * (ri - 1)).to_u32() }
-        let gg: u32 = if gi == 0 { 0 } else { (95 + 40 * (gi - 1)).to_u32() }
-        let bb: u32 = if bi == 0 { 0 } else { (95 + 40 * (bi - 1)).to_u32() }
-        pack_rgb(rr, gg, bb)
+pub fn unknown_target() -> Target {
+    Target { kind: KIND_UNKNOWN, cp: 0, fg: 0, bg: 0, attrs: 0 }
+}
+
+/// The source color for a glyph: the terminal default becomes bone, and
+/// colors too dark to read on blood are lifted.
+pub fn glyph_color(fg: u32) -> u32 {
+    if fg == DEFAULT_COLOR {
+        return BONE
+    }
+    let peak: u32 = std.num.max(red_of(fg), std.num.max(green_of(fg), blue_of(fg)))
+    if peak >= MIN_INK {
+        fg
     } else {
-        let g: u32 = (8 + 10 * (i - 232)).to_u32()
-        pack_rgb(g, g, g)
+        mix_rgb(fg, BONE, 0.55)
     }
 }
 
-/// Flatten a VT packed color to `0xRRGGBB` (`FG_DEFAULT` for default).
-pub fn color_packed(c: vt.PackedColor) -> u32 {
-    match c.to_color() {
-        .Default => FG_DEFAULT,
-        .Rgb { r, g, b } => pack_rgb(r.to_u32(), g.to_u32(), b.to_u32()),
-        .Indexed(idx) => indexed_to_rgb(idx),
+/// Decide what a cell shows, given its source sample and the two liquid
+/// pixels (`top`, `bot`) that sit behind it. `flat` paints one color per cell
+/// instead of two half-block pixels.
+pub fn target_for(s: CellSample, top: u32, bot: u32, flat: bool) -> Target {
+    if s.width == 0 {
+        return Target { kind: KIND_SKIP, cp: 0, fg: 0, bg: 0, attrs: 0 }
     }
+    let avg: u32 = mix_rgb(top, bot, 0.5)
+    if s.cp == 0 {
+        if s.bg != DEFAULT_COLOR {
+            // an underline on a painted blank is drawn in the text color
+            let line: u16 = s.attrs & ATTR_UNDERLINE
+            let ink: u32 = if line != 0 { glyph_color(s.fg) } else { 0 }
+            return Target { kind: KIND_FLAT, cp: 0x20, fg: ink, bg: mix_rgb(s.bg, avg, BG_BLEND), attrs: line }
+        }
+        if flat {
+            return Target { kind: KIND_FLAT, cp: 0x20, fg: 0, bg: avg, attrs: 0 }
+        }
+        return Target { kind: KIND_POOL, cp: HALF_BLOCK, fg: top, bg: bot, attrs: 0 }
+    }
+    let bg: u32 = if s.bg == DEFAULT_COLOR { scale_rgb(avg, GLYPH_SHADE) } else { mix_rgb(s.bg, avg, BG_BLEND) }
+    Target { kind: KIND_GLYPH, cp: s.cp, fg: glyph_color(s.fg), bg: bg, attrs: s.attrs }
 }
 
-/// Map a VT style onto this tool's SGR attribute bits:
-/// bit0 bold, bit1 dim, bit2 italic, bit3 underline, bit4 blink,
-/// bit5 reverse, bit6 strike.
-pub fn style_attrs(st: vt.Style) -> u16 {
-    let a: u16 = 0
-    if st.has_attr(vt.ATTR_BOLD) {
-        a = a | 1
+/// How far the terminal's cell is from what it should show, as a number a
+/// renderer can rank: `255` means it must be rewritten (different glyph,
+/// attributes, glyph color, or kind of cell), anything lower is the largest
+/// channel distance of the liquid colors, so only drift is ever ranked.
+pub fn target_error(have: Target, want: Target) -> u32 {
+    if have.kind != want.kind || have.cp != want.cp || have.attrs != want.attrs {
+        return 255
     }
-    if st.has_attr(vt.ATTR_DIM) {
-        a = a | 2
+    let d: u32 = if want.kind == KIND_GLYPH {
+        if have.fg != want.fg {
+            return 255
+        }
+        color_drift(have.bg, want.bg)
+    } else if want.kind == KIND_POOL {
+        std.num.max(color_drift(have.fg, want.fg), color_drift(have.bg, want.bg))
+    } else {
+        if (want.attrs & ATTR_UNDERLINE) != 0 && have.fg != want.fg {
+            return 255
+        }
+        color_drift(have.bg, want.bg)
     }
-    if st.has_attr(vt.ATTR_ITALIC) {
-        a = a | 4
-    }
-    if st.underline() != vt.Underline.None {
-        a = a | 8
-    }
-    if st.has_attr(vt.ATTR_BLINK) {
-        a = a | 16
-    }
-    if st.has_attr(vt.ATTR_REVERSE) {
-        a = a | 32
-    }
-    if st.has_attr(vt.ATTR_STRIKE) {
-        a = a | 64
-    }
-    a
-}
-
-/// Blend a blood red (`red`) into an explicit cell background (`base`)
-/// with strength `t` (clamped to 0..1), per RGB channel.
-pub fn blend_bg(base: u32, red: u32, t: f64) -> u32 {
-    let a: f64 = if t > 1.0 { 1.0 } else { if t < 0.0 { 0.0 } else { t } }
-    let a255: u32 = (a * 255.0).to_u32()
-    let inv: u32 = 255 - a255
-    let br: u32 = (base >> 16) & 0xFF
-    let bg0: u32 = (base >> 8) & 0xFF
-    let bb: u32 = base & 0xFF
-    let rr: u32 = (red >> 16) & 0xFF
-    let rg: u32 = (red >> 8) & 0xFF
-    let rb: u32 = red & 0xFF
-    pack_rgb((br * inv + rr * a255) / 255, (bg0 * inv + rg * a255) / 255, (bb * inv + rb * a255) / 255)
+    if d > 254 { 254 } else { d }
 }
 
 /// Append `cp` to `out` as UTF-8.
-priv fn push_cp(mut out: std.bytes.Bytes, cp: u32) {
+pub fn push_cp(mut out: std.bytes.Bytes, cp: u32) {
     if cp < 0x80 {
         out.push_byte(cp.to_u8())
     } else if cp < 0x800 {
@@ -133,235 +119,288 @@ priv fn push_cp(mut out: std.bytes.Bytes, cp: u32) {
     }
 }
 
-/// Absolute cursor position (1-based), as a CSI H sequence.
-priv fn Renderer.emit_cup(mut out: std.bytes.Bytes, row: u64, col: u64) {
-    out.push_str("\x1b[")
-    out.push_u64(row + 1)
-    out.push_str(";")
-    out.push_u64(col + 1)
-    out.push_str("H")
+priv fn push_rgb(mut out: std.bytes.Bytes, c: u32) {
+    out.push_u64(red_of(c).to_u64())
+    out.push_byte(';')
+    out.push_u64(green_of(c).to_u64())
+    out.push_byte(';')
+    out.push_u64(blue_of(c).to_u64())
 }
 
-/// Emit the SGR state for a run, resetting first; tracks what is on screen.
-priv fn Renderer.emit_sgr(mut r: Renderer, mut out: std.bytes.Bytes, fg: u32, bg: u32, attrs: u16) {
-    if fg == r.cur_fg && bg == r.cur_bg && attrs == r.cur_attrs {
-        return
+/// Start the next SGR parameter: a `;` between parameters, nothing before the
+/// first.
+priv fn sgr_sep(mut out: std.bytes.Bytes, count: u64) {
+    if count > 0 {
+        out.push_byte(';')
     }
-    out.push_str("\x1b[0")
-    if fg != FG_DEFAULT {
-        out.push_str(";38;2;")
-        out.push_u64(((fg >> 16) & 0xFF).to_u64())
-        out.push_str(";")
-        out.push_u64(((fg >> 8) & 0xFF).to_u64())
-        out.push_str(";")
-        out.push_u64((fg & 0xFF).to_u64())
-    }
-    if bg != FG_DEFAULT {
-        out.push_str(";48;2;")
-        out.push_u64(((bg >> 16) & 0xFF).to_u64())
-        out.push_str(";")
-        out.push_u64(((bg >> 8) & 0xFF).to_u64())
-        out.push_str(";")
-        out.push_u64((bg & 0xFF).to_u64())
-    }
-    if (attrs & 1) != 0 {
-        out.push_str(";1")
-    }
-    if (attrs & 2) != 0 {
-        out.push_str(";2")
-    }
-    if (attrs & 4) != 0 {
-        out.push_str(";3")
-    }
-    if (attrs & 8) != 0 {
-        out.push_str(";4")
-    }
-    if (attrs & 16) != 0 {
-        out.push_str(";5")
-    }
-    if (attrs & 32) != 0 {
-        out.push_str(";7")
-    }
-    if (attrs & 64) != 0 {
-        out.push_str(";9")
-    }
-    out.push_str("m")
-    r.cur_fg = fg
-    r.cur_bg = bg
-    r.cur_attrs = attrs
 }
 
-/// Whether `modes` differs from the mode state last emitted to the terminal.
-pub fn Renderer.mode_delta(r: Renderer, modes: vt.Modes) -> bool {
-    let alt: bool = modes.screen is .Alternate
-    alt != r.last_alt || modes.cursor_visible != r.last_cursor_visible
+/// Diff renderer. It remembers what every cell of the real terminal shows,
+/// plus the cursor and SGR state, and writes only what changed.
+pub struct Renderer {
+    pub rows: u64,
+    pub cols: u64,
+    pub flat: bool,
+    pub threshold: u32,
+    /// Most liquid-only cells rewritten per frame; glyph changes always go through.
+    pub budget: u64,
+    pub prev: Vec<Target>,
+    pub want: Vec<Target>,
+    pub err: Vec<u8>,
+    pub hist: Vec<u64>,
+    pub sgr_known: bool,
+    pub cur_fg: u32,
+    pub cur_bg: u32,
+    pub cur_attrs: u16,
+    pub pos_known: bool,
+    pub cur_row: u64,
+    pub cur_col: u64,
+    pub frames: u64,
 }
 
-/// Render one frame as a minimal diff against the last emitted screen.
-///
-/// Original glyphs, foreground colors and attributes are reproduced exactly;
-/// blood backgrounds are painted wherever the field is strong enough —
-/// onto whitespace cells outright, and behind glyphs as a tint (blended when
-/// the cell carries an explicit background) — so the piped tool's text stays
-/// readable while stains sweep over it. Each frame is wrapped in DEC
-/// synchronized update markers to avoid tearing.
-pub fn Renderer.render_frame(mut r: Renderer, samples: [CellSample], intensity: [f64], modes: vt.Modes, mut out: std.bytes.Bytes) {
-    out.push_str("\x1b[?2026h")
-    if r.first_frame {
-        out.push_str("\x1b[2J")
-        r.first_frame = false
-    }
-    let alt: bool = modes.screen is .Alternate
-    if alt != r.last_alt {
-        if alt {
-            out.push_str("\x1b[?1049h")
-        } else {
-            out.push_str("\x1b[?1049l")
-        }
-        r.last_alt = alt
-    }
-    if modes.cursor_visible != r.last_cursor_visible {
-        if modes.cursor_visible {
-            out.push_str("\x1b[?25h")
-        } else {
-            out.push_str("\x1b[?25l")
-        }
-        r.last_cursor_visible = modes.cursor_visible
-    }
-    // effective target style per cell: blood backgrounds paint whitespace
-    // outright and tint content cells (blended over explicit backgrounds)
-    let n: u64 = r.rows * r.cols
-    let t_style: Vec<u64> = Vec.with_capacity(n)
-    let i: u64 = 0
-    while i < n {
-        let s: CellSample = samples[i]
-        let bg: u32 = s.bg
-        let inten: f64 = intensity[i]
-        if s.width != 0 && inten > RIPPLE_THRESHOLD {
-            // snap to a discrete band so neighbouring cells paint identical
-            // colors and glyph runs coalesce instead of shattering per-cell
-            let snapped: f64 = snap_intensity(inten, RIPPLE_BANDS)
-            let red: u32 = ripple_packed(snapped)
-            bg = if s.bg == FG_DEFAULT { red } else { blend_bg(s.bg, red, snapped) }
-        }
-        t_style.push(s.fg.to_u64() | (bg.to_u64() << 32))
-        i += 1
-    }
-    // diff-render row by row in style-grouped runs
-    for row in 0..r.rows {
-        let base: u64 = row * r.cols
-        let c: u64 = 0
-        while c < r.cols {
-            let i2: u64 = base + c
-            let same: bool = samples[i2].cp == r.last_cp[i2] && t_style[i2] == r.last_style[i2] && samples[i2].attrs == r.last_attrs[i2]
-            if same {
-                c += 1
-                continue
-            }
-            let run_start: u64 = c
-            let run_end: u64 = c + 1
-            while run_end < r.cols {
-                let j: u64 = base + run_end
-                let style_break: bool = t_style[j] != t_style[base + run_start] || samples[j].attrs != samples[base + run_start].attrs
-                if style_break {
-                    break
-                }
-                let j_same: bool = samples[j].cp == r.last_cp[j] && t_style[j] == r.last_style[j] && samples[j].attrs == r.last_attrs[j]
-                if j_same {
-                    break
-                }
-                run_end += 1
-            }
-            // position, style, text
-            Renderer.emit_cup(mut out, row, run_start)
-            let s0: CellSample = samples[base + run_start]
-            let run_bg: u32 = (t_style[base + run_start] >> 32).to_u32()
-            Renderer.emit_sgr(mut r, mut out, s0.fg, run_bg, s0.attrs)
-            let tc: u64 = run_start
-            while tc < run_end {
-                let sc: CellSample = samples[base + tc]
-                if sc.width == 2 {
-                    push_cp(mut out, sc.cp)
-                    tc += 2
-                } else if sc.width == 0 {
-                    tc += 1
-                } else {
-                    if sc.cp == 0 {
-                        out.push_byte(32)
-                    } else {
-                        push_cp(mut out, sc.cp)
-                    }
-                    tc += 1
-                }
-            }
-            // record what is now on screen
-            let k: u64 = run_start
-            while k < run_end {
-                r.last_cp[base + k] = samples[base + k].cp
-                r.last_style[base + k] = t_style[base + k]
-                r.last_attrs[base + k] = samples[base + k].attrs
-                k += 1
-            }
-            c = run_end
-        }
-    }
-    out.push_str("\x1b[?2026l")
-}
-
-/// Restore terminal state at end of stream: SGR reset, leave alternate
-/// screen if we entered one, cursor visible.
-pub fn Renderer.finish(mut r: Renderer, mut out: std.bytes.Bytes) {
-    if r.cur_fg != FG_DEFAULT || r.cur_bg != FG_DEFAULT || r.cur_attrs != 0 {
-        out.push_str("\x1b[0m")
-        r.cur_fg = FG_DEFAULT
-        r.cur_bg = FG_DEFAULT
-        r.cur_attrs = 0
-    }
-    if r.last_alt {
-        out.push_str("\x1b[?1049l")
-        r.last_alt = false
-    }
-    out.push_str("\x1b[?25h")
-}
-
-/// Fresh renderer whose "last emitted screen" is all blanks in default style.
-pub fn Renderer.new(rows: u64, cols: u64) -> Renderer {
+/// A renderer for `rows` x `cols` cells. Liquid drift below `threshold` is
+/// never redrawn; beyond it, only the `budget` cells that drifted furthest are
+/// redrawn each frame (by default a quarter of the screen), which keeps a
+/// stormy pool from flooding the terminal.
+pub fn Renderer.new(rows: u64, cols: u64, flat: bool, threshold: u32) -> Renderer {
     let n: u64 = rows * cols
-    let last_cp: Vec<u32> = Vec.with_capacity(n)
-    let last_style: Vec<u64> = Vec.with_capacity(n)
-    let last_attrs: Vec<u16> = Vec.with_capacity(n)
-    let default_style: u64 = FG_DEFAULT.to_u64() | (FG_DEFAULT.to_u64() << 32)
-    for _init in 0..n {
-        last_cp.push(0)
-        last_style.push(default_style)
-        last_attrs.push(0)
+    let prev: Vec<Target> = Vec.with_capacity(n)
+    let want: Vec<Target> = Vec.with_capacity(n)
+    let err: Vec<u8> = Vec.with_capacity(n)
+    for _cell in 0..n {
+        prev.push(unknown_target())
+        want.push(unknown_target())
+        err.push(0)
+    }
+    let hist: Vec<u64> = Vec.with_capacity(256)
+    for _bucket in 0..256 {
+        hist.push(0)
     }
     Renderer {
         rows: rows,
         cols: cols,
-        last_cp: last_cp,
-        last_style: last_style,
-        last_attrs: last_attrs,
-        cur_fg: FG_DEFAULT,
-        cur_bg: FG_DEFAULT,
+        flat: flat,
+        threshold: threshold,
+        budget: std.num.max(n / 4, 96),
+        prev: prev,
+        want: want,
+        err: err,
+        hist: hist,
+        sgr_known: false,
+        cur_fg: DEFAULT_COLOR,
+        cur_bg: DEFAULT_COLOR,
         cur_attrs: 0,
-        last_cursor_visible: true,
-        last_alt: false,
-        first_frame: true,
+        pos_known: false,
+        cur_row: 0,
+        cur_col: 0,
+        frames: 0,
     }
 }
 
-/// Diff state of the rendered surface plus the mode state last emitted.
-pub struct Renderer {
-    pub rows: u64,
-    pub cols: u64,
-    pub last_cp: Vec<u32>,
-    pub last_style: Vec<u64>,
-    pub last_attrs: Vec<u16>,
-    pub cur_fg: u32,
-    pub cur_bg: u32,
-    pub cur_attrs: u16,
-    pub last_cursor_visible: bool,
-    pub last_alt: bool,
-    pub first_frame: bool,
+/// Forget everything about the real screen (after a clear or a resize): the
+/// next frame repaints every cell.
+pub fn Renderer.invalidate(mut r: Renderer) {
+    for cell in mut r.prev {
+        cell = unknown_target()
+    }
+    r.sgr_known = false
+    r.pos_known = false
+}
+
+/// Move the cursor to `(row, col)` with the cheapest sequence.
+priv fn Renderer.move_to(mut r: Renderer, mut out: std.bytes.Bytes, row: u64, col: u64) {
+    if r.pos_known && r.cur_row == row && r.cur_col == col {
+        return
+    }
+    if r.pos_known && r.cur_row == row && col > r.cur_col {
+        let n: u64 = col - r.cur_col
+        out.push_str("\x1b[")
+        if n > 1 {
+            out.push_u64(n)
+        }
+        out.push_byte('C')
+    } else {
+        out.push_str("\x1b[")
+        out.push_u64(row + 1)
+        out.push_byte(';')
+        out.push_u64(col + 1)
+        out.push_byte('H')
+    }
+    r.cur_row = row
+    r.cur_col = col
+    r.pos_known = true
+}
+
+/// Bring the terminal's pen to `(fg, bg, attrs)`, emitting only the codes that
+/// differ from the tracked state in one SGR sequence.
+priv fn Renderer.set_pen(mut r: Renderer, mut out: std.bytes.Bytes, fg: u32, bg: u32, attrs: u16) {
+    if r.sgr_known && r.cur_fg == fg && r.cur_bg == bg && r.cur_attrs == attrs {
+        return
+    }
+    let cf: u32 = r.cur_fg
+    let cb: u32 = r.cur_bg
+    let ca: u16 = r.cur_attrs
+    let n: u64 = 0
+    out.push_str("\x1b[")
+    if !r.sgr_known || (ca & attrs) != ca {
+        // an attribute has to go: a reset beats the per-attribute off codes
+        out.push_byte('0')
+        n += 1
+        cf = DEFAULT_COLOR
+        cb = DEFAULT_COLOR
+        ca = 0
+    }
+    let add: u16 = attrs & ~ca
+    if (add & ATTR_BOLD) != 0 {
+        sgr_sep(mut out, n)
+        out.push_byte('1')
+        n += 1
+    }
+    if (add & ATTR_DIM) != 0 {
+        sgr_sep(mut out, n)
+        out.push_byte('2')
+        n += 1
+    }
+    if (add & ATTR_ITALIC) != 0 {
+        sgr_sep(mut out, n)
+        out.push_byte('3')
+        n += 1
+    }
+    if (add & ATTR_UNDERLINE) != 0 {
+        sgr_sep(mut out, n)
+        out.push_byte('4')
+        n += 1
+    }
+    if (add & ATTR_BLINK) != 0 {
+        sgr_sep(mut out, n)
+        out.push_byte('5')
+        n += 1
+    }
+    if (add & ATTR_REVERSE) != 0 {
+        sgr_sep(mut out, n)
+        out.push_byte('7')
+        n += 1
+    }
+    if (add & ATTR_STRIKE) != 0 {
+        sgr_sep(mut out, n)
+        out.push_byte('9')
+        n += 1
+    }
+    if fg != cf {
+        sgr_sep(mut out, n)
+        if fg == DEFAULT_COLOR {
+            out.push_str("39")
+        } else {
+            out.push_str("38;2;")
+            push_rgb(mut out, fg)
+        }
+        n += 1
+    }
+    if bg != cb {
+        sgr_sep(mut out, n)
+        if bg == DEFAULT_COLOR {
+            out.push_str("49")
+        } else {
+            out.push_str("48;2;")
+            push_rgb(mut out, bg)
+        }
+        n += 1
+    }
+    out.push_byte('m')
+    r.cur_fg = fg
+    r.cur_bg = bg
+    r.cur_attrs = attrs
+    r.sgr_known = true
+}
+
+/// Draw one frame: `samples` is the source screen (`rows * cols`), `pixels`
+/// the shaded liquid (`cols` wide, `2 * rows` tall) and `graphemes` the text
+/// of every grapheme cluster in `samples` (see `sample_graphemes`). Writes a
+/// minimal diff against what the terminal shows, inside a synchronized-update
+/// bracket, and returns how many cells it wrote.
+///
+/// Anything that is not just liquid drift (new or changed glyphs, attributes,
+/// a cell changing kind) is always written. Liquid drift is ranked by how far
+/// each cell has moved from what the terminal shows, and only the worst
+/// `budget` cells are redrawn: the rest keep accumulating error and win a later
+/// frame, so a calm pool costs nothing and a stormy one stays bounded.
+pub fn Renderer.render(mut r: Renderer, samples: [CellSample], pixels: [u32], graphemes: Map<u32, str>, mut out: std.bytes.Bytes) -> u64 {
+    let cols: u64 = r.cols
+    for bucket in 0..256 {
+        r.hist[bucket] = 0
+    }
+    let must: u64 = 0
+    for row in 0..r.rows {
+        for col in 0..cols {
+            let i: u64 = row * cols + col
+            let want: Target = target_for(samples[i], pixels[2 * row * cols + col], pixels[(2 * row + 1) * cols + col], r.flat)
+            r.want[i] = want
+            let e: u32 = if want.kind == KIND_SKIP { 0 } else { target_error(r.prev[i], want) }
+            if want.kind == KIND_SKIP {
+                r.prev[i] = want
+            }
+            if e == 255 {
+                must += 1
+            } else if e > r.threshold {
+                r.hist[e.to_u64()] += 1
+            }
+            r.err[i] = e.to_u8()
+        }
+    }
+    // the drift level above which the budget is spent
+    let room: u64 = if r.budget > must { r.budget - must } else { 0 }
+    let cut: u32 = r.threshold + 1
+    let seen: u64 = 0
+    let level: u32 = 254
+    let found: bool = false
+    while level > r.threshold && !found {
+        seen += r.hist[level.to_u64()]
+        if seen > room {
+            cut = level + 1
+            found = true
+        }
+        level -= 1
+    }
+    let wrote: u64 = 0
+    for row in 0..r.rows {
+        for col in 0..cols {
+            let i: u64 = row * cols + col
+            if r.err[i].to_u32() >= cut {
+                let want: Target = r.want[i]
+                if wrote == 0 {
+                    out.push_str("\x1b[?2026h")
+                }
+                r.move_to(mut out, row, col)
+                // a blank cell's foreground is invisible (unless it carries
+                // an underline): keep the pen's
+                let plain_blank: bool = want.cp == 0x20 && (want.attrs & ATTR_UNDERLINE) == 0
+                let fg: u32 = if plain_blank && r.sgr_known { r.cur_fg } else { want.fg }
+                r.set_pen(mut out, fg, want.bg, want.attrs)
+                if want.cp >= GRAPHEME_BASE {
+                    if graphemes.get_view(want.cp) is .Some(text) {
+                        out.push_str(text)
+                    } else {
+                        out.push_byte(' ')
+                    }
+                    // terminals disagree on how wide some clusters are: the
+                    // next cell is placed absolutely
+                    r.pos_known = false
+                } else {
+                    push_cp(mut out, want.cp)
+                }
+                r.prev[i] = want
+                wrote += 1
+                r.cur_col += if samples[i].width == 2 { 2 } else { 1 }
+                if r.cur_col >= cols {
+                    // the cursor now sits in the deferred-wrap position
+                    r.pos_known = false
+                }
+            }
+        }
+    }
+    if wrote > 0 {
+        out.push_str("\x1b[?2026l")
+        r.frames += 1
+    }
+    wrote
 }

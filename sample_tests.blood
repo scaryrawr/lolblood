@@ -1,0 +1,115 @@
+namespace lolblood
+
+priv fn feed(mut t: vt.Terminal, s: str) {
+    t.feed(std.bytes.of_str(s))
+}
+
+test "sampling reads glyphs, colors, attributes and blanks" {
+    let t: vt.Terminal = vt.Terminal.new(2, 8)
+    feed(mut t, "\x1b[1;38;2;10;20;30mA\x1b[0m B\x1b[48;5;196m \x1b[0m")
+    let s: Vec<CellSample> = sample_frame(t, 2, 8)
+    assert s.len() == 16
+    assert s[0].cp == 0x41
+    assert s[0].fg == 0x0A141E
+    assert s[0].attrs == ATTR_BOLD
+    assert s[0].bg == DEFAULT_COLOR
+    // a space is open water
+    assert s[1].cp == 0
+    assert s[2].cp == 0x42
+    assert s[2].fg == DEFAULT_COLOR
+    // a painted blank keeps its background
+    assert s[3].cp == 0
+    assert s[3].bg == 0xFF0000
+    assert s[4].cp == 0
+    assert s[4].bg == DEFAULT_COLOR
+    // untouched second row
+    assert s[8].cp == 0
+}
+
+test "wide glyphs sample as a head of width two and a width-zero tail" {
+    let t: vt.Terminal = vt.Terminal.new(1, 6)
+    feed(mut t, "a\u{30A2}b")
+    let s: Vec<CellSample> = sample_frame(t, 1, 6)
+    assert s[0].cp == 0x61
+    assert s[0].width == 1
+    assert s[1].cp == 0x30A2
+    assert s[1].width == 2
+    assert s[2].width == 0
+    assert s[3].cp == 0x62
+}
+
+test "a grapheme cluster samples as one glyph whose text can be recovered" {
+    let t: vt.Terminal = vt.Terminal.new(1, 8)
+    // a wide emoji with VS16, then e with a combining acute
+    feed(mut t, "\u{2764}\u{FE0F}e\u{301}z")
+    let s: Vec<CellSample> = sample_frame(t, 1, 8)
+    assert s[0].cp >= GRAPHEME_BASE
+    assert s[0].width == 2
+    assert s[1].width == 0
+    assert s[2].cp >= GRAPHEME_BASE
+    assert s[2].width == 1
+    assert s[2].cp != s[0].cp
+    assert s[3].cp == 0x7A
+    let text: Map<u32, str> = sample_graphemes(t, s, 8)
+    assert text.len() == 2
+    assert text.get(s[0].cp)? == "\u{2764}\u{FE0F}"
+    assert text.get(s[2].cp)? == "e\u{301}"
+    assert grapheme_id("e\u{301}") == s[2].cp
+    // different clusters on the same base letter stay apart
+    assert grapheme_id("e\u{301}") != grapheme_id("e\u{300}")
+}
+
+test "reverse video becomes a bone block with dark text" {
+    let t: vt.Terminal = vt.Terminal.new(1, 6)
+    feed(mut t, "\x1b[7mX\x1b[0m\x1b[7;38;2;1;2;3m \x1b[0m\x1b[31;7mY")
+    let s: Vec<CellSample> = sample_frame(t, 1, 6)
+    assert s[0].cp == 0x58
+    assert s[0].fg == INK_ON_BONE
+    assert s[0].bg == BONE
+    assert (s[0].attrs & ATTR_REVERSE) == 0
+    // reversed blank with an explicit foreground is a solid block of it
+    assert s[1].cp == 0
+    assert s[1].bg == 0x010203
+    // explicit red text reversed: red block, dark ink
+    assert s[2].cp == 0x59
+    assert s[2].bg == 0xCD0000
+    assert s[2].fg == INK_ON_BONE
+}
+
+test "a moving glyph arrives at its bow and leaves from its stern" {
+    let rows: u64 = 1
+    let cols: u64 = 8
+    let before: Vec<CellSample> = blank_samples(rows, cols)
+    before[2] = CellSample { cp: 0x40, width: 1, fg: DEFAULT_COLOR, bg: DEFAULT_COLOR, attrs: 0 }
+    before[3] = CellSample { cp: 0x40, width: 1, fg: DEFAULT_COLOR, bg: DEFAULT_COLOR, attrs: 0 }
+    let after: Vec<CellSample> = blank_samples(rows, cols)
+    after[3] = CellSample { cp: 0x40, width: 1, fg: DEFAULT_COLOR, bg: DEFAULT_COLOR, attrs: 0 }
+    after[4] = CellSample { cp: 0x40, width: 1, fg: DEFAULT_COLOR, bg: DEFAULT_COLOR, attrs: 0 }
+    let d: Vec<f64> = Vec.new()
+    occupancy_delta(after, before, mut d)
+    assert d.len() == 8
+    assert d[2] == 0.0 - 1.0
+    assert d[3] == 0.0
+    assert d[4] == 1.0
+    assert d[0] == 0.0
+    assert d[7] == 0.0
+}
+
+test "light marks push less than solid glyphs and painted blanks count in between" {
+    let solid: CellSample = CellSample { cp: 0x23, width: 1, fg: DEFAULT_COLOR, bg: DEFAULT_COLOR, attrs: 0 }
+    let dot: CellSample = CellSample { cp: 0x2E, width: 1, fg: DEFAULT_COLOR, bg: DEFAULT_COLOR, attrs: 0 }
+    let panel: CellSample = CellSample { cp: 0, width: 1, fg: DEFAULT_COLOR, bg: 0x2020FF, attrs: 0 }
+    assert occupancy(solid) == 1.0
+    assert occupancy(dot) > 0.0
+    assert occupancy(dot) < occupancy(solid)
+    assert occupancy(panel) > 0.0
+    assert occupancy(panel) < occupancy(solid)
+    assert occupancy(blank_sample()) == 0.0
+    // after a resize the old frame is shorter: the new cells arrive from nothing
+    let grown: Vec<CellSample> = blank_samples(1, 3)
+    grown[2] = solid
+    let d: Vec<f64> = Vec.new()
+    occupancy_delta(grown, blank_samples(1, 2), mut d)
+    assert d.len() == 3
+    assert d[2] == 1.0
+}

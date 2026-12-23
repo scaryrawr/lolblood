@@ -1,0 +1,251 @@
+namespace lolblood
+
+priv fn total_height(l: Liquid) -> f64 {
+    let s: f64 = 0.0
+    for y in 0..l.h {
+        for x in 0..l.w {
+            s += l.height[l.at(x, y)]
+        }
+    }
+    s
+}
+
+priv fn peak_height(l: Liquid) -> f64 {
+    let m: f64 = 0.0
+    for y in 0..l.h {
+        for x in 0..l.w {
+            m = std.f64.max(m, std.f64.abs(l.height[l.at(x, y)]))
+        }
+    }
+    m
+}
+
+priv fn delta_at(rows: u64, cols: u64, r: u64, c: u64, d: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    for i in 0..(rows * cols) {
+        out.push(if i == r * cols + c { d } else { 0.0 })
+    }
+    out
+}
+
+/// Mean absolute velocity and height: how restless the surface still is.
+/// Shared with the engine tests.
+pub fn Liquid.energy(l: Liquid) -> f64 {
+    let sum: f64 = 0.0
+    for y in 1..(l.h + 1) {
+        for x in 1..(l.w + 1) {
+            let i: u64 = y * l.stride + x
+            sum += std.f64.abs(l.vel[i]) + 0.5 * std.f64.abs(l.height[i])
+        }
+    }
+    sum / (l.w * l.h).to_f64()
+}
+
+test "a splash rings out symmetrically, conserves volume, and then dies away" {
+    let l: Liquid = Liquid.new(10, 20)
+    l.splash(10.0, 10.0, 0.05, 2.0)
+    for _a in 0..12 {
+        l.step()
+    }
+    for y in 0..l.h {
+        for x in 0..l.w {
+            let left: f64 = l.height[l.at(x, y)]
+            let right: f64 = l.height[l.at(l.w - 1 - x, y)]
+            assert std.f64.abs(left - right) < 1.0e-12
+        }
+    }
+    // the drop left the middle: a ring has formed, and nothing was created
+    assert peak_height(l) > 0.0005
+    assert std.f64.abs(total_height(l)) < 1.0e-9
+    let early: f64 = l.energy()
+    for _b in 0..1500 {
+        l.step()
+    }
+    assert l.energy() < early * 0.05
+}
+
+test "waves reflect off the walls instead of draining away" {
+    // a splash against the left wall keeps its energy: the same drop in the
+    // middle of a far wider pool would spread; here the wall mirrors it
+    let wall: Liquid = Liquid.new(6, 6)
+    wall.splash(0.5, 6.0, 0.05, 1.5)
+    let before: f64 = wall.energy()
+    for _s in 0..40 {
+        wall.step()
+    }
+    assert wall.energy() > before * 0.05
+    for y in 0..wall.h {
+        assert std.f64.is_finite(wall.height[wall.at(0, y)])
+    }
+}
+
+test "arriving glyphs raise a crest and departing glyphs dig a trough" {
+    let up: Liquid = Liquid.new(5, 9)
+    up.agitate(delta_at(5, 9, 2, 4, 1.0), 5, 9)
+    let down: Liquid = Liquid.new(5, 9)
+    down.agitate(delta_at(5, 9, 2, 4, -1.0), 5, 9)
+    // cell (2, 4) is pixel rows 4 and 5, column 4
+    assert up.vel[up.at(4, 4)] > 0.003
+    assert down.vel[down.at(4, 4)] < -0.003
+    assert std.f64.abs(up.vel[up.at(4, 4)] + down.vel[down.at(4, 4)]) < 1.0e-12
+    // the push is soft: it reaches the neighbours but fades with distance
+    assert up.vel[up.at(5, 4)] > 0.0
+    assert up.vel[up.at(5, 4)] < up.vel[up.at(4, 4)]
+}
+
+test "a crowded screen pushes each cell less than a lone glyph" {
+    let cells: u64 = 8 * 16
+    let lone: Liquid = Liquid.new(8, 16)
+    lone.agitate(delta_at(8, 16, 4, 8, 1.0), 8, 16)
+    let crowd: Liquid = Liquid.new(8, 16)
+    let all: Vec<f64> = Vec.new()
+    for _i in 0..cells {
+        all.push(1.0)
+    }
+    crowd.agitate(all, 8, 16)
+    let lone_push: f64 = lone.vel[lone.at(8, 8)]
+    let crowd_push: f64 = crowd.vel[crowd.at(8, 8)]
+    assert crowd_push > 0.0
+    // a lone glyph's own push peaks at ~0.13 of a full-field push; the crowd
+    // damping must still leave each of 128 cells well under a full kick
+    assert crowd_push < KICK_BASE * 0.5
+    assert lone_push > 0.002
+}
+
+test "sustained one-sided forcing stays bounded" {
+    let cells: u64 = 8 * 16
+    let l: Liquid = Liquid.new(8, 16)
+    for t in 0..400 {
+        let d: Vec<f64> = Vec.new()
+        for i in 0..cells {
+            // a checkerboard that flips every tick: the worst case for the grid
+            let sign: f64 = if (i + t) % 2 == 0 { 1.0 } else { 0.0 - 1.0 }
+            d.push(sign)
+        }
+        l.agitate(d, 8, 16)
+        l.step()
+    }
+    assert std.f64.is_finite(l.energy())
+    assert peak_height(l) < 2.0
+}
+
+test "ambient rain keeps the surface alive without stirring it up" {
+    let l: Liquid = Liquid.new(10, 30)
+    let drips: u64 = 0
+    let last: u64 = l.next_drip
+    for _t in 0..800 {
+        l.ambient()
+        l.step()
+        if l.next_drip != last {
+            drips += 1
+            last = l.next_drip
+        }
+    }
+    assert drips >= 3
+    assert l.energy() > 0.0
+    assert peak_height(l) < 0.5
+}
+
+test "shading lights slopes facing the lamp and sinks the far side" {
+    let l: Liquid = Liquid.new(4, 12)
+    let px: Vec<u32> = Vec.new()
+    l.shade(1.0, mut px)
+    assert px.len() == l.w * l.h
+    let flat: u32 = px[4 * l.w + 6]
+    // blood: red dominates, nothing is bright
+    assert red_of(flat) > green_of(flat) * 3
+    assert red_of(flat) < 120
+    // the surface facing the lamp (top-left) rises toward the right
+    for y in 0..l.h {
+        for x in 0..l.w {
+            l.height[l.at(x, y)] = 0.02 * x.to_f64()
+        }
+    }
+    l.shade(1.0, mut px)
+    let lit: u32 = px[4 * l.w + 6]
+    for y in 0..l.h {
+        for x in 0..l.w {
+            l.height[l.at(x, y)] = 0.02 * (l.w - x).to_f64()
+        }
+    }
+    l.shade(1.0, mut px)
+    let dark: u32 = px[4 * l.w + 6]
+    assert red_of(lit) > red_of(dark)
+    assert red_of(lit) > red_of(flat)
+}
+
+test "shade alpha drains the pool to black" {
+    let l: Liquid = Liquid.new(3, 6)
+    let px: Vec<u32> = Vec.new()
+    l.shade(0.0, mut px)
+    for i in 0..px.len() {
+        assert px[i] == 0
+    }
+}
+
+test "a resized pool keeps the waves both sizes share" {
+    let l: Liquid = Liquid.new(10, 20)
+    l.splash(6.0, 8.0, 0.05, 2.0)
+    for _s in 0..10 {
+        l.step()
+    }
+    let same: Liquid = l.resized(10, 20)
+    for y in 0..l.h {
+        for x in 0..l.w {
+            assert std.f64.abs(same.height[same.at(x, y)] - l.height[l.at(x, y)]) < 1.0e-9
+            assert same.vel[same.at(x, y)] == l.vel[l.at(x, y)]
+        }
+    }
+    let wide: Liquid = l.resized(12, 30)
+    assert wide.w == 30
+    assert wide.h == 24
+    // far from the walls that moved, the ripple carries on untouched
+    assert wide.vel[wide.at(6, 8)] == l.vel[l.at(6, 8)]
+    assert std.f64.abs(total_height(wide)) < 1.0e-9
+}
+
+test "pulling a wall in piles the blood against it and pushing it out lets the pool slump" {
+    let calm: Liquid = Liquid.new(10, 20)
+    let narrow: Liquid = calm.resized(10, 16)
+    assert narrow.vel[narrow.at(15, 10)] > 0.01
+    assert narrow.vel[narrow.at(0, 10)] == 0.0
+    // a wave leaves the wall, but no liquid is added or taken: the level of
+    // the pool does not move for good
+    let net: f64 = 0.0
+    for y in 0..narrow.h {
+        for x in 0..narrow.w {
+            net += narrow.vel[narrow.at(x, y)]
+        }
+    }
+    assert std.f64.abs(net) < 1.0e-9
+    let wide: Liquid = calm.resized(10, 26)
+    assert wide.vel[wide.at(25, 10)] < -0.01
+    let short: Liquid = calm.resized(7, 20)
+    assert short.vel[short.at(10, 13)] > 0.01
+    // jumping straight to a far bigger window sloshes no harder than a drag
+    let far: Liquid = calm.resized(10, 200)
+    assert std.f64.abs(far.vel[far.at(199, 10)]) <= WALL_KICK * WALL_REACH * 1.3
+    // the slosh rolls across, bounces and settles
+    for _s in 0..300 {
+        narrow.step()
+    }
+    assert std.f64.is_finite(narrow.energy())
+    assert narrow.energy() > 0.0
+    assert peak_height(narrow) < 0.5
+}
+
+test "a pool squeezed to one cell and poured back out stays well-behaved" {
+    let l: Liquid = Liquid.new(5, 10)
+    l.splash(5.0, 5.0, 0.05, 2.0)
+    let tiny: Liquid = l.resized(1, 1)
+    tiny.step()
+    let px: Vec<u32> = Vec.new()
+    tiny.shade(1.0, mut px)
+    assert px.len() == 2
+    let back: Liquid = tiny.resized(5, 10)
+    for _s in 0..50 {
+        back.step()
+    }
+    assert std.f64.is_finite(back.energy())
+    assert peak_height(back) < 0.5
+}

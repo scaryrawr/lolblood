@@ -1,0 +1,39 @@
+name: Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Install the pinned compiler
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz" -o compiler.tar.gz
+          echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  compiler.tar.gz" | sha256sum -c -
+          tar -xzf compiler.tar.gz
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Check, lint and test
+        run: |
+          blood check
+          blood lint
+          blood test
+      - name: Build the binary and run it
+        run: |
+          blood build
+          ./lolblood --version
+          # stdout is not a terminal here, so the stream must come out untouched
+          test "$(printf 'hello\nworld\n' | ./lolblood)" = "$(printf 'hello\nworld\n')"

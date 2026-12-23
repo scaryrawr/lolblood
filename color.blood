@@ -1,0 +1,176 @@
+namespace lolblood
+
+/// Sentinel packed color marking "terminal default" (foreground or background).
+pub const DEFAULT_COLOR: u32 = 0xFFFFFFFF
+
+/// SGR attribute bits this tool carries from the source stream to the screen.
+pub const ATTR_BOLD: u16 = 1
+pub const ATTR_DIM: u16 = 2
+pub const ATTR_ITALIC: u16 = 4
+pub const ATTR_UNDERLINE: u16 = 8
+pub const ATTR_BLINK: u16 = 16
+pub const ATTR_REVERSE: u16 = 32
+pub const ATTR_STRIKE: u16 = 64
+
+/// Text drawn in the terminal's default foreground is repainted in this
+/// bone white: the whole screen sits on dark blood, so the user's own default
+/// (dark on a light theme, light grey on a dark one) cannot be trusted.
+pub const BONE: u32 = 0xEBDDD3
+
+/// Pack 0-255 channels into `0xRRGGBB`.
+pub fn pack_rgb(r: u32, g: u32, b: u32) -> u32 {
+    (r << 16) | (g << 8) | b
+}
+
+pub fn red_of(c: u32) -> u32 {
+    (c >> 16) & 0xFF
+}
+
+pub fn green_of(c: u32) -> u32 {
+    (c >> 8) & 0xFF
+}
+
+pub fn blue_of(c: u32) -> u32 {
+    c & 0xFF
+}
+
+/// Clamp a channel value computed in floating point to 0..=255.
+pub fn channel(v: f64) -> u32 {
+    if v <= 0.0 {
+        0
+    } else if v >= 255.0 {
+        255
+    } else {
+        v.to_u32()
+    }
+}
+
+/// Blend `other` into `base` with strength `t` (clamped to 0..1), per channel:
+/// `t = 0` keeps `base`, `t = 1` takes `other`.
+pub fn mix_rgb(base: u32, other: u32, t: f64) -> u32 {
+    let a: f64 = if t > 1.0 { 1.0 } else { if t < 0.0 { 0.0 } else { t } }
+    let a255: u32 = (a * 255.0).to_u32()
+    let inv: u32 = 255 - a255
+    pack_rgb(
+        (red_of(base) * inv + red_of(other) * a255) / 255,
+        (green_of(base) * inv + green_of(other) * a255) / 255,
+        (blue_of(base) * inv + blue_of(other) * a255) / 255,
+    )
+}
+
+/// Scale every channel by `f` (clamped to the channel range).
+pub fn scale_rgb(c: u32, f: f64) -> u32 {
+    pack_rgb(channel(red_of(c).to_f64() * f), channel(green_of(c).to_f64() * f), channel(blue_of(c).to_f64() * f))
+}
+
+/// A channel on a roughly perceptual scale (a square-root squash): the dark
+/// reds of the pool, where the eye is picky, spread out; bright ones squeeze.
+priv fn channel_level(c: u32) -> u32 {
+    std.f64.sqrt(c.to_f64() * 256.0).to_u32()
+}
+
+/// How far apart two colors look: the largest per-channel difference on the
+/// squashed scale. For the blood palette, four units are about one step of
+/// its ramp, wherever on the ramp it is.
+pub fn color_drift(a: u32, b: u32) -> u32 {
+    let dr: u32 = channel_level(red_of(a))
+    let dg: u32 = channel_level(green_of(a))
+    let db: u32 = channel_level(blue_of(a))
+    let er: u32 = channel_level(red_of(b))
+    let eg: u32 = channel_level(green_of(b))
+    let eb: u32 = channel_level(blue_of(b))
+    let r: u32 = if dr > er { dr - er } else { er - dr }
+    let g: u32 = if dg > eg { dg - eg } else { eg - dg }
+    let b2: u32 = if db > eb { db - eb } else { eb - db }
+    let m: u32 = if r > g { r } else { g }
+    if m > b2 { m } else { b2 }
+}
+
+/// Resolve an xterm indexed color (0-255) to `0xRRGGBB` using the standard
+/// 16-color palette, 6x6x6 cube and grayscale ramp.
+pub fn indexed_to_rgb(idx: u8) -> u32 {
+    let i: u64 = idx.to_u64()
+    if i < 16 {
+        if i == 0 {
+            0x000000
+        } else if i == 1 {
+            0xCD0000
+        } else if i == 2 {
+            0x00CD00
+        } else if i == 3 {
+            0xCDCD00
+        } else if i == 4 {
+            0x0000EE
+        } else if i == 5 {
+            0xCD00CD
+        } else if i == 6 {
+            0x00CDCD
+        } else if i == 7 {
+            0xE5E5E5
+        } else if i == 8 {
+            0x7F7F7F
+        } else if i == 9 {
+            0xFF0000
+        } else if i == 10 {
+            0x00FF00
+        } else if i == 11 {
+            0xFFFF00
+        } else if i == 12 {
+            0x5C5CFF
+        } else if i == 13 {
+            0xFF00FF
+        } else if i == 14 {
+            0x00FFFF
+        } else {
+            0xFFFFFF
+        }
+    } else if i < 232 {
+        let v: u64 = i - 16
+        let ri: u64 = v / 36
+        let gi: u64 = (v / 6) % 6
+        let bi: u64 = v % 6
+        let rr: u32 = if ri == 0 { 0 } else { (95 + 40 * (ri - 1)).to_u32() }
+        let gg: u32 = if gi == 0 { 0 } else { (95 + 40 * (gi - 1)).to_u32() }
+        let bb: u32 = if bi == 0 { 0 } else { (95 + 40 * (bi - 1)).to_u32() }
+        pack_rgb(rr, gg, bb)
+    } else {
+        let g: u32 = (8 + 10 * (i - 232)).to_u32()
+        pack_rgb(g, g, g)
+    }
+}
+
+/// Flatten a VT packed color to `0xRRGGBB` (`DEFAULT_COLOR` for default).
+pub fn color_packed(c: vt.PackedColor) -> u32 {
+    match c.to_color() {
+        .Default => DEFAULT_COLOR,
+        .Rgb { r, g, b } => pack_rgb(r.to_u32(), g.to_u32(), b.to_u32()),
+        .Indexed(idx) => indexed_to_rgb(idx),
+    }
+}
+
+/// Map a VT style onto this tool's SGR attribute bits.
+pub fn style_attrs(st: vt.Style) -> u16 {
+    let a: u16 = 0
+    if st.has_attr(vt.ATTR_BOLD) {
+        a = a | ATTR_BOLD
+    }
+    if st.has_attr(vt.ATTR_DIM) {
+        a = a | ATTR_DIM
+    }
+    if st.has_attr(vt.ATTR_ITALIC) {
+        a = a | ATTR_ITALIC
+    }
+    if st.underline() != vt.Underline.None {
+        a = a | ATTR_UNDERLINE
+    }
+    if st.has_attr(vt.ATTR_BLINK) {
+        a = a | ATTR_BLINK
+    }
+    if st.has_attr(vt.ATTR_REVERSE) {
+        a = a | ATTR_REVERSE
+    }
+    if st.has_attr(vt.ATTR_STRIKE) {
+        a = a | ATTR_STRIKE
+    }
+    a
+}

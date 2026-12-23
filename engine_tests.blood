@@ -1,170 +1,322 @@
 namespace lolblood
 
-test "sl-like stream: glyphs survive, ripples bloom around motion" {
-    let engine: Engine = Engine.new(6, 20)
-    let f1: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[3;11H========\x1b[?2026l")
-    engine.ingest(f1)
-    let f2: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[3;10H========\x1b[?2026l")
-    engine.ingest(f2)
-    engine.finish()
-    assert engine.frames >= 2
-    // ripples bloomed into the stream
-    let text: str = std.text.from_utf8_slice(engine.out.view_of())?
-    assert text.contains("48;2;")
-    // the train survives on screen; per-cell ripple tint splits glyph runs in
-    // the byte stream, so check the replayed screen (f1's trailing '=' at
-    // col 17 persists — the VT grid does not auto-clear — hence >= 8)
+priv fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn glyphs(s: [CellSample]) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s[i].cp != 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Tick until the engine hands the terminal back (bounded).
+priv fn run_out(mut e: Engine) -> u64 {
+    let ticks: u64 = 0
+    while !e.finished() && ticks < 600 {
+        e.tick()
+        ticks += 1
+    }
+    ticks
+}
+
+priv fn out_text(e: Engine) -> str {
+    std.text.from_utf8_slice(e.out.view_of()) catch { std.Malformed { .. } => "<malformed utf-8>" }
+}
+
+test "a full-screen program is shown on the alternate screen and the terminal is handed back" {
+    let e: Engine = Engine.new(6, 20, Options.default())
+    e.push(bytes_of("\x1b[?1049h\x1b[3;5Hhello"))
+    e.tick()
+    let first: str = out_text(e)
+    // enter the alternate screen before anything is cleared or drawn
+    assert first.starts_with("\x1b[?1049h")
+    let clear_at: u64 = first.find("\x1b[2J")?
+    assert clear_at > 0
+    assert first.contains("\x1b[?25l")
+    e.end_input()
+    run_out(mut e)
+    assert e.finished()
+    let all: str = out_text(e)
+    // the program's own bytes are not replayed: the show is all that was drawn
+    assert all.ends_with("\x1b[?1049l")
     let replay: vt.Terminal = vt.Terminal.new(6, 20)
-    replay.feed(engine.out.view_of())
-    let s: Vec<CellSample> = sample_frame(replay, 6, 20)
-    let eqs: u64 = 0
-    let i: u64 = 0
-    while i < 120 {
-        if s[i].cp == 61 {
-            eqs += 1
+    replay.feed(e.out.view_of())
+    assert !replay.is_alt_screen()
+    assert replay.modes().cursor_visible
+    assert replay.modes().autowrap
+}
+
+test "every glyph the program drew is on screen, in place, over blood" {
+    let e: Engine = Engine.new(8, 30, Options.default())
+    e.push(bytes_of("\x1b[?1049h\x1b[2;3H\x1b[1;32mBLOOD\x1b[0m\x1b[5;10H~~~~~~~~"))
+    for _t in 0..40 {
+        e.tick()
+    }
+    let replay: vt.Terminal = vt.Terminal.new(8, 30)
+    replay.feed(e.out.view_of())
+    let shown: Vec<CellSample> = sample_frame(replay, 8, 30)
+    let source: Vec<CellSample> = sample_frame(e.term, 8, 30)
+    assert glyphs(source) == 13
+    let cells: u64 = 8 * 30
+    for i in 0..cells {
+        if source[i].cp != 0 {
+            assert shown[i].cp == source[i].cp
+            assert shown[i].fg == glyph_color(source[i].fg)
+            assert shown[i].attrs == source[i].attrs
+        } else {
+            // open water: two liquid pixels, all of it red
+            assert shown[i].cp == HALF_BLOCK
+            assert red_of(shown[i].fg) >= green_of(shown[i].fg)
+            assert red_of(shown[i].bg) >= blue_of(shown[i].bg)
         }
-        i += 1
     }
-    assert eqs >= 8
 }
 
-test "moving content spawns stronger ripples than static content" {
-    let moving: Engine = Engine.new(4, 20)
-    let m1: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[2;10H####\x1b[?2026l")
-    moving.ingest(m1)
-    let m2: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[2;9H####\x1b[?2026l")
-    moving.ingest(m2)
-    let still: Engine = Engine.new(4, 20)
-    let s1: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[2;10H####\x1b[?2026l")
-    still.ingest(s1)
-    let s2: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[2;10H####\x1b[?2026l")
-    still.ingest(s2)
-    // the moving engine detected a velocity, so its newest ripple is stronger
-    let moving_amp: f64 = 0.0
-    let mi: u64 = 0
-    while mi < moving.field.ripples.len() {
-        if moving.field.ripples[mi].amp > moving_amp {
-            moving_amp = moving.field.ripples[mi].amp
+test "bulk text is spread over time, completes, and ends on the same screen" {
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..400 {
+        text.push_str("line ")
+        text.push_u64(i)
+        text.push_str("\r\n")
+    }
+    let e: Engine = Engine.new(10, 40, Options.default())
+    e.push(text.view_of())
+    e.tick()
+    // the first tick showed a few lines, not the whole file
+    assert e.pending.len() > text.len() / 2
+    let ticks: u64 = 1
+    while e.pending.len() > 0 && ticks < 2000 {
+        e.tick()
+        ticks += 1
+    }
+    assert e.pending.len() == 0
+    assert ticks > 15
+    assert ticks < 200
+    let direct: vt.Terminal = vt.Terminal.new(10, 40)
+    direct.feed(text.view_of())
+    for r in 0..10 {
+        assert e.term.row_text(r) == direct.row_text(r)
+    }
+}
+
+test "scrolling text never leaves a glyph from an earlier frame behind" {
+    let rows: u64 = 10
+    let cols: u64 = 40
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..200 {
+        let n: u64 = (i * 7) % 31 + 1
+        for _k in 0..n {
+            text.push_byte(0x41 + ((i + 3) % 26).to_u8())
         }
-        mi += 1
+        text.push_str("\n")
     }
-    let still_amp: f64 = 0.0
-    let si: u64 = 0
-    while si < still.field.ripples.len() {
-        if still.field.ripples[si].amp > still_amp {
-            still_amp = still.field.ripples[si].amp
-        }
-        si += 1
-    }
-    assert moving_amp > still_amp
-}
-
-test "idle stream stays quiet after the first frame" {
-    let engine: Engine = Engine.new(4, 10)
-    let b1: Vec<u8> = std.bytes.of_str("\x1b[H")
-    engine.ingest(b1)
-    let after_first: u64 = engine.out.len()
-    let b2: Vec<u8> = std.bytes.of_str("")
-    engine.ingest(b2)
-    assert engine.out.len() == after_first
-    assert engine.frames == 1
-}
-
-test "cmatrix-like burst without markers flushes per chunk" {
-    let engine: Engine = Engine.new(3, 8)
-    let b1: Vec<u8> = std.bytes.of_str("\x1b[2J\x1b[Habc")
-    engine.ingest(b1)
-    let b2: Vec<u8> = std.bytes.of_str("\x1b[2d\x1b[3dXYZ")
-    engine.ingest(b2)
-    assert engine.frames >= 2
-    // glyphs survive on the replayed screen ("abc" row 0 cols 0-2, "XYZ" row
-    // 2 cols 3-5; ripple tint may split them across byte-stream runs)
-    let replay: vt.Terminal = vt.Terminal.new(3, 8)
-    replay.feed(engine.out.view_of())
-    let s: Vec<CellSample> = sample_frame(replay, 3, 8)
-    assert s[0].cp == 97
-    assert s[1].cp == 98
-    assert s[2].cp == 99
-    assert s[2 * 8 + 3].cp == 88
-    assert s[2 * 8 + 4].cp == 89
-    assert s[2 * 8 + 5].cp == 90
-}
-
-test "cursor visibility passes through and restores" {
-    let engine: Engine = Engine.new(2, 6)
-    let b1: Vec<u8> = std.bytes.of_str("\x1b[?25lhello")
-    engine.ingest(b1)
-    let text1: str = std.text.from_utf8_slice(engine.out.view_of())?
-    assert text1.contains("\x1b[?25l")
-    // "hello" survives on the replayed screen (tint may split the byte runs)
-    let replay: vt.Terminal = vt.Terminal.new(2, 6)
-    replay.feed(engine.out.view_of())
-    let s: Vec<CellSample> = sample_frame(replay, 2, 6)
-    assert s[0].cp == 104
-    assert s[1].cp == 101
-    assert s[2].cp == 108
-    assert s[3].cp == 108
-    assert s[4].cp == 111
-    engine.finish()
-    let text2: str = std.text.from_utf8_slice(engine.out.view_of())?
-    assert text2.contains("\x1b[?25h")
-}
-
-test "alternate screen passes through and is left at finish" {
-    let engine: Engine = Engine.new(2, 6)
-    let b1: Vec<u8> = std.bytes.of_str("\x1b[?1049h\x1b[Hmatrix")
-    engine.ingest(b1)
-    let t1: str = std.text.from_utf8_slice(engine.out.view_of())?
-    assert t1.contains("\x1b[?1049h")
-    engine.finish()
-    let t2: str = std.text.from_utf8_slice(engine.out.view_of())?
-    assert t2.contains("\x1b[?1049l")
-}
-
-test "colored content keeps its colors" {
-    let engine: Engine = Engine.new(2, 10)
-    let b1: Vec<u8> = std.bytes.of_str("\x1b[32mok\x1b[39m")
-    engine.ingest(b1)
-    // replay through a fresh terminal: green fg must survive on 'ok'
-    let replay: vt.Terminal = vt.Terminal.new(2, 10)
-    replay.feed(engine.out.view_of())
-    let st: vt.Style = replay.style_at(0, 0)
-    let fg: vt.Color = st.fg.to_color()
-    let is_green: bool = match fg {
-        .Rgb { r, g, b } => r == 0 && g == 205 && b == 0,
-        .Indexed(idx) => idx == 2,
-        .Default => false,
-    }
-    assert is_green
-}
-
-test "ripple tint passes under content; glyphs and fg survive" {
-    let engine: Engine = Engine.new(4, 12)
-    let f1: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[2;4H####\x1b[?2026l")
-    engine.ingest(f1)
-    let f2: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[2;3H####\x1b[?2026l")
-    engine.ingest(f2)
-    engine.finish()
-    // replay our output into a fresh terminal and inspect the final screen
-    let replay: vt.Terminal = vt.Terminal.new(4, 12)
-    replay.feed(engine.out.view_of())
-    let s: Vec<CellSample> = sample_frame(replay, 4, 12)
-    let i: u64 = 0
-    let n: u64 = 4 * 12
-    let hashes: u64 = 0
-    let tinted: u64 = 0
-    while i < n {
-        if s[i].cp == 35 {
-            hashes += 1
-            // ripples never touch the foreground
-            assert s[i].fg == FG_DEFAULT
-            if s[i].bg != FG_DEFAULT {
-                tinted += 1
+    let e: Engine = Engine.new(rows, cols, Options.default())
+    let replay: vt.Terminal = vt.Terminal.new(rows, cols)
+    e.push(text.view_of())
+    let wrong: u64 = 0
+    for _t in 0..120 {
+        e.tick()
+        replay.feed(e.out.view_of())
+        e.out.clear()
+        let shown: Vec<CellSample> = sample_frame(replay, rows, cols)
+        let source: Vec<CellSample> = sample_frame(e.term, rows, cols)
+        for i in 0..(rows * cols) {
+            let want: u32 = if source[i].cp == 0 { HALF_BLOCK } else { source[i].cp }
+            if shown[i].cp != want {
+                wrong += 1
             }
         }
-        i += 1
     }
-    assert hashes == 5 // f1's col-6 '#' persists: the VT grid does not auto-clear
-    // rings sweep over content: glyph cells carry the tint underneath
-    assert tinted >= 1
+    assert wrong == 0
+}
+
+test "a long backlog is spread evenly over its span instead of speeding up" {
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i in 0..2400 {
+        text.push_str("0123456789\r\n")
+    }
+    let e: Engine = Engine.new(10, 40, Options.default())
+    e.push(text.view_of())
+    for _t in 0..60 {
+        e.tick()
+    }
+    // 2400 lines over 8 s at 30 fps is ten lines a tick
+    let left: u64 = e.pending.len() / 12
+    assert left > 1750
+    assert left < 1850
+    for _t in 0..60 {
+        e.tick()
+    }
+    let later: u64 = e.pending.len() / 12
+    assert left - later > 550
+    assert left - later < 650
+}
+
+test "text that fits a screen is shown at once, and --no-pace shows everything at once" {
+    let e: Engine = Engine.new(10, 40, Options.default())
+    e.push(bytes_of("one\r\ntwo\r\nthree\r\nfour\r\n"))
+    e.tick()
+    assert e.pending.len() == 0
+    assert glyphs(e.cur) == 3 + 3 + 5 + 4
+    let big: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..300 {
+        big.push_u64(i)
+        big.push_str("\r\n")
+    }
+    let o: Options = Options { fps: 30, flat: false, pace: false, speed: 90, threshold: 3 }
+    let f: Engine = Engine.new(10, 40, o)
+    f.push(big.view_of())
+    f.tick()
+    assert f.pending.len() == 0
+}
+
+test "lines piped without carriage returns still start at the left edge" {
+    let e: Engine = Engine.new(6, 20, Options.default())
+    e.push(bytes_of("one\ntwo\nthree\n"))
+    e.tick()
+    assert e.term.row_text(0).starts_with("one")
+    assert e.term.row_text(1).starts_with("two")
+    assert e.term.row_text(2).starts_with("three")
+    assert glyphs(e.cur) == 3 + 3 + 5
+}
+
+test "a frame the program is still drawing is held back until it completes" {
+    let e: Engine = Engine.new(6, 20, Options.default())
+    e.push(bytes_of("\x1b[?1049h\x1b[?2026h\x1b[2;2HHALF"))
+    e.tick()
+    assert glyphs(e.cur) == 0
+    e.push(bytes_of("\x1b[?2026l"))
+    e.tick()
+    assert glyphs(e.cur) == 4
+    // a source that never closes its frame is not held forever
+    let stuck: Engine = Engine.new(6, 20, Options.default())
+    stuck.push(bytes_of("\x1b[?1049h\x1b[?2026h\x1b[2;2HHALF"))
+    for _t in 0..(SYNC_HOLD_MAX + 2) {
+        stuck.tick()
+    }
+    assert glyphs(stuck.cur) == 4
+}
+
+test "plain text is handed back to the terminal after the show" {
+    let e: Engine = Engine.new(6, 20, Options.default())
+    e.push(bytes_of("hello\r\nworld\r\n"))
+    e.end_input()
+    let ticks: u64 = run_out(mut e)
+    assert e.finished()
+    // the show lasts a while, then the transcript lands in the real scrollback
+    assert ticks > 30
+    let text: str = out_text(e)
+    assert text.starts_with("\x1b[?1049h")
+    assert text.ends_with("\x1b[?1049lhello\r\nworld\r\n")
+}
+
+test "nothing is drawn for an empty stream and a blank one passes straight through" {
+    let none: Engine = Engine.new(6, 20, Options.default())
+    none.end_input()
+    none.tick()
+    assert none.finished()
+    assert none.out.len() == 0
+    let blank: Engine = Engine.new(6, 20, Options.default())
+    blank.push(bytes_of("\n\n"))
+    blank.end_input()
+    run_out(mut blank)
+    assert blank.finished()
+    assert out_text(blank) == "\n\n"
+}
+
+test "a settled block of glyphs stirs the pool only once it moves" {
+    let moving: Engine = Engine.new(8, 60, Options.default())
+    let still: Engine = Engine.new(8, 60, Options.default())
+    moving.push(bytes_of("\x1b[?1049h"))
+    still.push(bytes_of("\x1b[?1049h"))
+    for row in 3..6 {
+        moving.push(bytes_of("\x1b[${row};3H##########"))
+        still.push(bytes_of("\x1b[${row};3H##########"))
+    }
+    // let the splash of the block arriving die away in both pools
+    for _w in 0..200 {
+        moving.tick()
+        still.tick()
+    }
+    for t in 0..30 {
+        let col: u64 = 3 + t
+        for row in 3..6 {
+            moving.push(bytes_of("\x1b[${row};${col}H##########"))
+        }
+        moving.tick()
+        still.tick()
+        // the program wipes the cell the block just left
+        for row in 3..6 {
+            moving.push(bytes_of("\x1b[${row};${col}H "))
+        }
+    }
+    assert moving.liquid.energy() > still.liquid.energy() * 1.5
+}
+
+test "resizing repaints the whole new screen with the glyphs where they were" {
+    let e: Engine = Engine.new(6, 20, Options.default())
+    e.push(bytes_of("\x1b[?1049h\x1b[2;4HTIDE"))
+    for _t in 0..5 {
+        e.tick()
+    }
+    e.out.clear()
+    e.resize(8, 30)
+    e.tick()
+    // every cell is drawn over, so the screen is never blanked first
+    assert !out_text(e).contains("\x1b[2J")
+    let replay: vt.Terminal = vt.Terminal.new(8, 30)
+    replay.feed(e.out.view_of())
+    let shown: Vec<CellSample> = sample_frame(replay, 8, 30)
+    assert shown[1 * 30 + 3].cp == 0x54
+    assert shown[1 * 30 + 6].cp == 0x45
+    // every other cell is open water again
+    assert shown[7 * 30 + 29].cp == HALF_BLOCK
+}
+
+test "line feeds still return the carriage after a reset or a mode change mid-chunk" {
+    let e: Engine = Engine.new(6, 20, Options.default())
+    // fewer lines than the screen has rows: all of it is fed in one tick
+    e.push(bytes_of("one\x1bctwo\nthree\x1b[20lfour\nfive\n"))
+    e.tick()
+    let s: Vec<CellSample> = sample_frame(e.term, 6, 20)
+    assert s[0].cp == 0x74
+    assert s[1 * 20].cp == 0x74
+    assert s[1 * 20 + 5].cp == 0x66
+    assert s[2 * 20].cp == 0x66
+}
+
+test "a transcript longer than the replay cap keeps its last whole lines" {
+    let e: Engine = Engine.new(6, 20, Options.default())
+    let line: str = "row of the transcript, padded out to sixty-four bytes long.....\n"
+    assert line.len() == 64
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _l in 0..1000 {
+        chunk.push_str(line)
+    }
+    // the first line straddles the cut wherever it lands
+    e.push(bytes_of("odd"))
+    for _c in 0..(RAW_CAP / chunk.len() + 1) {
+        e.push(chunk.view_of())
+    }
+    e.push(bytes_of("the end\n"))
+    assert e.raw_ok
+    assert e.raw.len() <= RAW_CAP
+    assert e.raw.len() >= RAW_CAP / 2 - line.len()
+    let kept: [u8] = e.raw.view_of()
+    assert std.bytes.of_str(line).view_of() == kept[0..64]
+    assert std.bytes.of_str("the end\n").view_of() == kept[(kept.len() - 8)..kept.len()]
+}
+
+test "a signal gives the terminal back at once and delivers nothing" {
+    let e: Engine = Engine.new(6, 20, Options.default())
+    e.push(bytes_of("plain text\r\n"))
+    e.tick()
+    e.abort()
+    assert e.finished()
+    assert out_text(e).ends_with("\x1b[?1049l")
 }
