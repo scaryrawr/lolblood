@@ -96,6 +96,25 @@ COMMAND | lolblood [options]
    from what the terminal shows, and only the worst quarter of the screen is
    redrawn per frame, so a calm pool costs nothing and a storm stays bounded.
 
+## Install
+
+Build the release and install it as `~/.local/bin/lolblood`:
+
+```sh
+./install.sh
+```
+
+Use `PREFIX` or `--prefix` to install somewhere else. The binary is written to
+`<prefix>/bin/lolblood`; the command-line option takes precedence over the
+environment variable.
+
+```sh
+PREFIX="$HOME/.local" ./install.sh
+./install.sh --prefix /opt/lolblood
+```
+
+Make sure the resulting `bin` directory is on your `PATH`.
+
 ## Build, run and test
 
 ```sh
