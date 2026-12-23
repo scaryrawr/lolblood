@@ -1,5 +1,17 @@
 namespace lolblood
 
+/// User-facing liquid tuning multipliers. The defaults reproduce the original
+/// pool; the bounds keep the explicit wave update well behaved.
+pub const DEFAULT_THICKNESS: f64 = 1.0
+pub const DEFAULT_SPLASHINESS: f64 = 1.0
+pub const DEFAULT_DRIPS: f64 = 1.0
+pub const MIN_THICKNESS: f64 = 0.25
+pub const MAX_THICKNESS: f64 = 4.0
+pub const MIN_SPLASHINESS: f64 = 0.0
+pub const MAX_SPLASHINESS: f64 = 4.0
+pub const MIN_DRIPS: f64 = 0.0
+pub const MAX_DRIPS: f64 = 4.0
+
 /// How fast ripples travel: the wave equation's `c^2` in pixels^2 per tick.
 /// Blood is thick, so waves crawl (~0.4 pixel per tick).
 pub const WAVE_C2: f64 = 0.16
@@ -28,6 +40,7 @@ pub const DRIP_AMP: f64 = 0.05
 pub const DRIP_SIGMA: f64 = 1.1
 pub const DRIP_MIN: u64 = 70
 pub const DRIP_SPAN: u64 = 130
+priv const MAX_DRIP_INTERVAL: u64 = 1000000
 /// How hard a moving window edge shoves the liquid beside it, per pixel it
 /// moved (dragging the edge sends a train of these).
 pub const WALL_KICK: f64 = 0.022
@@ -88,6 +101,10 @@ pub struct Liquid {
     pub vignette: Vec<f64>,
     pub hold: Vec<u8>,
     pub crowd: f64,
+    pub thickness: f64,
+    pub splashiness: f64,
+    pub drips: f64,
+    pub rain_acc: f64,
     pub tick: u64,
     pub next_drip: u64,
     pub rng: u64,
@@ -127,8 +144,22 @@ pub fn blood_ramp() -> Vec<u32> {
     out
 }
 
-/// A pool for a terminal of `rows` x `cols` cells.
+/// A pool for a terminal of `rows` x `cols` cells with the default tuning.
 pub fn Liquid.new(rows: u64, cols: u64) -> Liquid {
+    Liquid.with_settings(rows, cols, DEFAULT_THICKNESS, DEFAULT_SPLASHINESS)
+}
+
+/// A pool with thickness and glyph/resize splash tuning, using default ambient drips.
+pub fn Liquid.with_settings(rows: u64, cols: u64, thickness: f64, splashiness: f64) -> Liquid {
+    Liquid.with_tuning(rows, cols, thickness, splashiness, DEFAULT_DRIPS)
+}
+
+/// A pool with explicit tuning multipliers. Direct callers get the same
+/// bounds as the command line, and non-finite values fall back to defaults.
+pub fn Liquid.with_tuning(rows: u64, cols: u64, thickness: f64, splashiness: f64, drips: f64) -> Liquid {
+    let thick: f64 = if std.f64.is_finite(thickness) { std.num.clamp(thickness, MIN_THICKNESS, MAX_THICKNESS) } else { DEFAULT_THICKNESS }
+    let splash: f64 = if std.f64.is_finite(splashiness) { std.num.clamp(splashiness, MIN_SPLASHINESS, MAX_SPLASHINESS) } else { DEFAULT_SPLASHINESS }
+    let drip: f64 = if std.f64.is_finite(drips) { std.num.clamp(drips, MIN_DRIPS, MAX_DRIPS) } else { DEFAULT_DRIPS }
     let w: u64 = cols
     let h: u64 = rows * 2
     let stride: u64 = w + 2
@@ -172,6 +203,10 @@ pub fn Liquid.new(rows: u64, cols: u64) -> Liquid {
         vignette: vignette,
         hold: held,
         crowd: 0.0,
+        thickness: thick,
+        splashiness: splash,
+        drips: drip,
+        rain_acc: 0.0,
         tick: 0,
         next_drip: 40,
         rng: 0x9E3779B97F4A7C15,
@@ -195,7 +230,7 @@ pub fn Liquid.rand(mut l: Liquid) -> f64 {
 /// wall; pushed out, the pool slumps after it. Either way a wave rolls across
 /// and bounces back.
 pub fn Liquid.resized(l: Liquid, rows: u64, cols: u64) -> Liquid {
-    let n: Liquid = Liquid.new(rows, cols)
+    let n: Liquid = Liquid.with_tuning(rows, cols, l.thickness, l.splashiness, l.drips)
     let w: u64 = std.num.min(l.w, n.w)
     let h: u64 = std.num.min(l.h, n.h)
     let level: f64 = 0.0
@@ -219,6 +254,7 @@ pub fn Liquid.resized(l: Liquid, rows: u64, cols: u64) -> Liquid {
         }
     }
     n.crowd = l.crowd
+    n.rain_acc = l.rain_acc
     n.tick = l.tick
     n.next_drip = l.next_drip
     n.rng = l.rng
@@ -234,11 +270,11 @@ pub fn Liquid.resized(l: Liquid, rows: u64, cols: u64) -> Liquid {
 /// profile, evened out to sum to zero), so it launches a ripple without
 /// raising or lowering any part of the pool for good.
 priv fn Liquid.shove(mut l: Liquid, across: bool, was: u64, now: u64) {
-    if was == now {
+    if was == now || l.splashiness == 0.0 {
         return
     }
     let moved: f64 = std.f64.min(std.f64.abs(now.to_f64() - was.to_f64()), WALL_REACH)
-    let amp: f64 = (if now < was { WALL_KICK } else { 0.0 - WALL_KICK }) * moved
+    let amp: f64 = (if now < was { WALL_KICK } else { 0.0 - WALL_KICK }) * moved * l.splashiness
     let along: u64 = if across { l.h } else { l.w }
     let depth: u64 = if across { l.w } else { l.h }
     let band: u64 = std.num.min(std.f64.ceil(4.0 * WALL_SIGMA).to_u64(), depth)
@@ -317,10 +353,10 @@ pub fn Liquid.agitate(mut l: Liquid, delta: [f64], rows: u64, cols: u64) {
     let cells: f64 = (rows * cols).to_f64()
     let activity: f64 = if cells > 0.0 { total / cells } else { 0.0 }
     l.crowd = l.crowd * 0.85 + activity * 0.15
-    if total <= 0.0 {
+    if total <= 0.0 || l.splashiness == 0.0 {
         return
     }
-    let gain: f64 = KICK_BASE / (1.0 + l.crowd / KICK_CROWD)
+    let gain: f64 = KICK_BASE * l.splashiness / (1.0 + l.crowd / KICK_CROWD)
     let stride: u64 = l.stride
     let w: u64 = l.w
     let h: u64 = l.h
@@ -402,6 +438,10 @@ pub fn Liquid.step(mut l: Liquid) {
     let stride: u64 = l.stride
     let w: u64 = l.w
     let h: u64 = l.h
+    // Thicker blood resists their motion. Keep the wave speed itself fixed
+    // so the explicit update remains stable across the tuning range.
+    let viscosity: f64 = VISCOSITY * l.thickness
+    let vel_damp: f64 = VEL_DAMP - (l.thickness - 1.0) * (1.0 - VEL_DAMP)
     l.mirror()
     let sum_v: f64 = 0.0
     for y in 1..(h + 1) {
@@ -412,7 +452,7 @@ pub fn Liquid.step(mut l: Liquid) {
             let vc: f64 = l.vel[i]
             let lap_h: f64 = l.height[i - 1] + l.height[i + 1] + l.height[i - stride] + l.height[i + stride] - 4.0 * hc
             let lap_v: f64 = l.vel[i - 1] + l.vel[i + 1] + l.vel[i - stride] + l.vel[i + stride] - 4.0 * vc
-            let nv: f64 = (vc + WAVE_C2 * lap_h + VISCOSITY * lap_v) * VEL_DAMP
+            let nv: f64 = (vc + WAVE_C2 * lap_h + viscosity * lap_v) * vel_damp
             l.next[i] = nv
             sum_v += nv
         }
@@ -431,9 +471,18 @@ pub fn Liquid.step(mut l: Liquid) {
     l.tick += 1
 }
 
-/// Faint rain plus an occasional drip: the pool is never quite dead.
+/// Faint rain plus an occasional drip. `drips` scales their frequency without
+/// changing the strength of glyph or resize splashes. Fractional rates carry
+/// over to the next tick, so a half rate produces rain every other tick.
 pub fn Liquid.ambient(mut l: Liquid) {
-    for _s in 0..AMBIENT_SPLASHES {
+    if l.drips == 0.0 {
+        return
+    }
+    l.rain_acc += l.drips
+    let rain_count: u64 = l.rain_acc.to_u64()
+    l.rain_acc -= rain_count.to_f64()
+    let splashes: u64 = AMBIENT_SPLASHES * rain_count
+    for _s in 0..splashes {
         let x: f64 = l.rand() * l.w.to_f64()
         let y: f64 = l.rand() * l.h.to_f64()
         let amp: f64 = AMBIENT_AMP * (0.5 + l.rand())
@@ -443,7 +492,14 @@ pub fn Liquid.ambient(mut l: Liquid) {
         let x: f64 = l.rand() * l.w.to_f64()
         let y: f64 = l.rand() * l.h.to_f64()
         l.splash(x, y, DRIP_AMP, DRIP_SIGMA)
-        l.next_drip = l.tick + DRIP_MIN + (l.rand() * DRIP_SPAN.to_f64()).to_u64()
+        let base: u64 = DRIP_MIN + (l.rand() * DRIP_SPAN.to_f64()).to_u64()
+        let interval: u64 = if l.drips == DEFAULT_DRIPS {
+            base
+        } else {
+            let scaled: f64 = std.f64.round(base.to_f64() / l.drips)
+            if scaled <= 1.0 { 1 } else if scaled >= MAX_DRIP_INTERVAL.to_f64() { MAX_DRIP_INTERVAL } else { scaled.to_u64() }
+        }
+        l.next_drip = l.tick + interval
     }
 }
 

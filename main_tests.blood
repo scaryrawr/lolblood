@@ -15,6 +15,30 @@ test "options are parsed and a bad one is reported instead of guessed" {
     assert parse_args(["--rainbow"]).error == "unknown option: --rainbow"
 }
 
+test "liquid tuning options are parsed and validated" {
+    let cli: Cli = parse_args(["--thickness", "2.5", "--splashiness", "0", "--drips", "2"])
+    assert cli.error == ""
+    assert cli.opts.thickness == 2.5
+    assert cli.opts.splashiness == 0.0
+    assert cli.opts.drips == 2.0
+    let defaults: Options = Options.default()
+    assert defaults.thickness == DEFAULT_THICKNESS
+    assert defaults.splashiness == DEFAULT_SPLASHINESS
+    assert defaults.drips == DEFAULT_DRIPS
+    assert parse_args(["--thickness"]).error != ""
+    assert parse_args(["--thickness", "0"]).error != ""
+    assert parse_args(["--thickness", "nan"]).error != ""
+    assert parse_args(["--splashiness"]).error != ""
+    assert parse_args(["--splashiness", "-1"]).error != ""
+    assert parse_args(["--splashiness", "5"]).error != ""
+    assert parse_args(["--splashiness", "nope"]).error != ""
+    assert parse_args(["--drips"]).error == "--drips needs a number from 0 to 4"
+    assert parse_args(["--drips", "-1"]).error != ""
+    assert parse_args(["--drips", "5"]).error != ""
+    assert parse_args(["--drips", "nope"]).error != ""
+    assert parse_args(["--drips", "nan"]).error != ""
+}
+
 test "a terminal size is kept within what the pool can hold" {
     let none: Size = clamp_size(Size { rows: 0, cols: 0 })
     assert none.rows == 1
