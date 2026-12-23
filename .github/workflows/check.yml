@@ -26,6 +26,8 @@ jobs:
           echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  compiler.tar.gz" | sha256sum -c -
           tar -xzf compiler.tar.gz
           echo "$PWD" >> "$GITHUB_PATH"
+      - name: Fetch the locked dependencies
+        run: blood pkg fetch
       - name: Check, lint and test
         run: |
           blood check
