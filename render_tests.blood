@@ -41,7 +41,7 @@ priv fn render_fixture() -> (Renderer, Vec<CellSample>, Vec<f64>) {
     (r, samples, intensity)
 }
 
-test "render preserves glyphs and ripples only whitespace" {
+test "render preserves glyphs and paints ripples into whitespace" {
     let (r, samples, intensity): (Renderer, Vec<CellSample>, Vec<f64>) = render_fixture()
     let modes: vt.Modes = vt.Modes.default()
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -50,13 +50,63 @@ test "render preserves glyphs and ripples only whitespace" {
     assert text.contains("\x1b[?2026h")
     assert text.contains("\x1b[2J")
     // glyph run: cursor position immediately followed by the text, no SGR
+    // (content cells carry zero intensity in this fixture, so no tint)
     assert text.contains("\x1b[1;1HAAAA")
-    // ripple background exists, painted after the glyph run (never over it)
+    // ripple background exists, painted after the glyph run
     assert text.contains("48;2;")
     let glyph_at: u64 = text.find("AAAA") catch { std.NotFound { .. } => 0 }
     let ripple_at: u64 = text.find("48;2;") catch { std.NotFound { .. } => 0 }
     assert ripple_at > glyph_at
     assert text.contains("\x1b[?2026l")
+}
+
+test "ripples tint content backgrounds, glyphs and fg untouched" {
+    // one row: "AB" then blanks; ripple intensity high across ALL cells
+    let r: Renderer = Renderer.new(1, 6)
+    let samples: Vec<CellSample> = Vec.new()
+    let cps: Vec<u32> = Vec.new()
+    cps.push(65) // A
+    cps.push(66) // B
+    cps.push(0)
+    cps.push(0)
+    cps.push(0)
+    cps.push(0)
+    let ci: u64 = 0
+    while ci < 6 {
+        samples.push(CellSample { cp: cps[ci], width: 1, fg: FG_DEFAULT, bg: FG_DEFAULT, attrs: 0 })
+        ci += 1
+    }
+    let intensity: Vec<f64> = Vec.new()
+    let ii: u64 = 0
+    while ii < 6 {
+        intensity.push(0.9)
+        ii += 1
+    }
+    let modes: vt.Modes = vt.Modes.default()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    Renderer.render_frame(mut r, samples, intensity, modes, mut out)
+    let text: str = std.text.from_utf8_slice(out.view_of())?
+    // glyphs still emitted verbatim, and a background is painted over them
+    assert text.contains("AB")
+    assert text.contains("48;2;")
+    // foreground is never painted: no fg SGR (38;2;) is ever emitted
+    assert !text.contains("38;2;")
+}
+
+test "blend_bg mixes ripple red into an explicit background" {
+    let base: u32 = 0x102030
+    let ripple: u32 = ripple_packed(1.0) // hot red, ~0xFF2216
+    // t=0 keeps base, t=1 takes ripple, mid is strictly between per channel
+    assert blend_bg(base, ripple, 0.0) == base
+    assert blend_bg(base, ripple, 1.0) == ripple
+    let mid: u32 = blend_bg(base, ripple, 0.5)
+    let br: u32 = (base >> 16) & 0xFF
+    let rr: u32 = (ripple >> 16) & 0xFF
+    let mr: u32 = (mid >> 16) & 0xFF
+    assert mr > br && mr < rr
+    // out-of-range t clamps
+    assert blend_bg(base, ripple, 5.0) == ripple
+    assert blend_bg(base, ripple, -1.0) == base
 }
 
 test "second identical frame renders only sync markers" {

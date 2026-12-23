@@ -2,7 +2,8 @@ namespace lolblood
 
 /// The lolblood pipeline: a VT emulator fed from the piped stream, a ripple
 /// field driven by frame-over-frame motion, and a diff renderer that keeps the
-/// original output intact while painting blood ripples into its whitespace.
+/// original glyphs, colors and modes intact while painting blood ripples over
+/// the frame (whitespace outright, content cells as a background tint).
 pub struct Engine {
     pub term: vt.Terminal,
     pub field: Field,

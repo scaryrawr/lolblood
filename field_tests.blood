@@ -51,9 +51,11 @@ test "intensity peaks at the ring radius" {
     let f: Field = Field.new(24, 80)
     f.spawn(40.0, 12.0, 1.0)
     f.advance()
+    let rp: Ripple = f.ripples[0]
     let g: Vec<f64> = f.intensity(24, 80)
     let center: f64 = g[12 * 80 + 40]
-    let ring_cell: f64 = g[12 * 80 + 43]
+    let ring_col: u64 = 40 + rp.radius.to_u64()
+    let ring_cell: f64 = g[12 * 80 + ring_col]
     let far: f64 = g[2 * 80 + 5]
     assert ring_cell > center
     assert far < center
@@ -77,4 +79,17 @@ test "red ramp is monotonic blood red" {
     assert hi == 0xFF2216
     assert ripple_packed(2.0) == hi
     assert ripple_packed(-1.0) == lo
+}
+
+test "intensity snaps to discrete band centers" {
+    // non-positive stays 0
+    assert snap_intensity(0.0, 24) == 0.0
+    assert snap_intensity(-1.0, 24) == 0.0
+    // band b covers [b/24, (b+1)/24) and snaps to its center (b + 0.5) / 24
+    assert snap_intensity(0.05, 24) == 1.5 / 24.0
+    assert snap_intensity(0.5, 24) == 12.5 / 24.0
+    // above the top band clamps to the last center
+    assert snap_intensity(5.0, 24) == 23.5 / 24.0
+    // monotonic: brighter intensities never snap dimmer
+    assert snap_intensity(0.3, 24) < snap_intensity(0.6, 24)
 }

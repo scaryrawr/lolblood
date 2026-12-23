@@ -151,12 +151,13 @@ pub struct Cluster {
 }
 
 /// Cap on ripples spawned per frame (biggest clusters win).
-pub const MAX_CLUSTERS_PER_FRAME: u64 = 10
+pub const MAX_CLUSTERS_PER_FRAME: u64 = 5
 
 /// Ripple amplitude from cluster size and local velocity: fast motion
-/// (the train, a falling matrix column) makes stronger, faster ripples.
+/// (the train, a falling matrix column) makes stronger, faster ripples;
+/// single-cell jitter stays a faint whisper.
 pub fn cluster_amp(cl: Cluster) -> f64 {
-    let amp: f64 = 0.22 + cl.size.to_f64() / 70.0 + cl.speed * 0.30
+    let amp: f64 = 0.18 + cl.size.to_f64() / 220.0 + cl.speed * 0.20
     if amp > RIPPLE_MAX_AMP {
         RIPPLE_MAX_AMP
     } else {

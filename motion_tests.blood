@@ -95,10 +95,10 @@ test "clusters group adjacent changes and rank by size" {
 test "cluster cap keeps the biggest clusters" {
     let width: u64 = 60
     let changed: Vec<bool> = Vec.new()
-    // ten isolated single cells, spaced far apart (no 8-connectivity)
+    // four isolated single cells, spaced far apart (no 8-connectivity)
     let i: u64 = 0
     while i < width {
-        let hot: bool = i == 5 || i == 11 || i == 17 || i == 23 || i == 29 || i == 35 || i == 41 || i == 47 || i == 53 || i == 59
+        let hot: bool = i == 5 || i == 11 || i == 17 || i == 23
         changed.push(hot)
         i += 1
     }
@@ -116,7 +116,7 @@ test "cluster cap keeps the biggest clusters" {
     }
     let m: Motion = Motion { changed: changed, any: true, row_vel: rv, col_vel: cv }
     let cs: Vec<Cluster> = find_clusters(m, 1, width)
-    assert cs.len() == 10
+    assert cs.len() == 4
     // cap trims to MAX_CLUSTERS_PER_FRAME even with more candidates
     let m2_changed: Vec<bool> = Vec.new()
     let k: u64 = 0
@@ -135,7 +135,8 @@ test "cluster cap keeps the biggest clusters" {
     }
     let m2: Motion = Motion { changed: m2_changed, any: true, row_vel: rv2, col_vel: cv2 }
     let cs2: Vec<Cluster> = find_clusters(m2, 1, 100)
-    assert cs2.len() <= MAX_CLUSTERS_PER_FRAME
+    // 15 isolated candidates (> cap): exactly the cap is picked
+    assert cs2.len() == MAX_CLUSTERS_PER_FRAME
 }
 
 test "cluster amplitude scales with size and speed" {

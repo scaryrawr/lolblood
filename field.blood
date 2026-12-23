@@ -13,13 +13,16 @@ pub struct Ripple {
 }
 
 /// Most rings alive at once; the weakest ring yields to a stronger newcomer.
-pub const MAX_RIPPLES: u64 = 64
+pub const MAX_RIPPLES: u64 = 12
 /// Per-frame amplitude multiplier.
-pub const RIPPLE_DECAY: f64 = 0.84
+pub const RIPPLE_DECAY: f64 = 0.72
 /// Rings below this amplitude are culled.
-pub const RIPPLE_MIN_AMP: f64 = 0.025
-/// Below this sampled intensity a whitespace cell stays untouched.
-pub const RIPPLE_THRESHOLD: f64 = 0.03
+pub const RIPPLE_MIN_AMP: f64 = 0.10
+/// Below this sampled intensity a cell stays untouched.
+pub const RIPPLE_THRESHOLD: f64 = 0.10
+/// Discrete intensity levels for painting: neighbouring cells sharing a band
+/// share exact colors, so glyph runs coalesce in the byte stream.
+pub const RIPPLE_BANDS: u64 = 24
 /// Spawn amplitude ceiling (velocity-scaled motion can ask for more).
 pub const RIPPLE_MAX_AMP: f64 = 1.5
 
@@ -41,7 +44,7 @@ pub fn Field.spawn(mut f: Field, x: f64, y: f64, amp_in: f64) {
     if amp <= 0.0 {
         return
     }
-    let rp: Ripple = Ripple { x: x, y: y, radius: 0.4, amp: amp, sigma: 1.05 }
+    let rp: Ripple = Ripple { x: x, y: y, radius: 0.4, amp: amp, sigma: 0.72 }
     if f.ripples.len() >= MAX_RIPPLES {
         let weakest: u64 = 0
         let wamp: f64 = f.ripples[0].amp
@@ -68,9 +71,9 @@ pub fn Field.advance(mut f: Field) {
     while i < f.ripples.len() {
         let rp: Ripple = f.ripples[i]
         let grown: Ripple = rp
-        grown.radius += 0.85 + 1.7 * rp.amp
+        grown.radius += 0.5 + 0.9 * rp.amp
         grown.amp *= RIPPLE_DECAY
-        grown.sigma = 1.05 + 0.24 * grown.radius
+        grown.sigma = 0.7 + 0.045 * grown.radius
         f.ripples[i] = grown
         if grown.amp < RIPPLE_MIN_AMP || grown.radius > f.max_dim {
             let lasti: u64 = f.ripples.len() - 1
@@ -105,7 +108,7 @@ pub fn Field.intensity(f: Field, rows: u64, cols: u64) -> Vec<f64> {
     let k: u64 = 0
     while k < f.ripples.len() {
         let rp: Ripple = f.ripples[k]
-        let reach: f64 = rp.radius + 3.0 * rp.sigma
+        let reach: f64 = rp.radius + 2.5 * rp.sigma
         let y1_raw: f64 = rp.y + reach
         let x1_raw: f64 = rp.x + reach
         if y1_raw < 0.0 || x1_raw < 0.0 {
@@ -140,6 +143,18 @@ pub fn Field.intensity(f: Field, rows: u64, cols: u64) -> Vec<f64> {
         k += 1
     }
     grid
+}
+
+/// Snap a continuous intensity onto the center of its band among `bands`
+/// levels, so neighboring cells paint identical colors. Values above the top
+/// band clamp to it; non-positive values stay 0.
+pub fn snap_intensity(t: f64, bands: u64) -> f64 {
+    if t <= 0.0 {
+        return 0.0
+    }
+    let b: u64 = (t * bands.to_f64()).to_u64()
+    let cb: u64 = if b >= bands { bands - 1 } else { b }
+    (cb.to_f64() + 0.5) / bands.to_f64()
 }
 
 /// Map an intensity (0..1+, clamped) onto a packed `0xRRGGBB` blood red:

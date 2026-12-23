@@ -1,16 +1,31 @@
 namespace lolblood
 
-test "sl-like stream: glyphs survive, ripples bloom in whitespace" {
+test "sl-like stream: glyphs survive, ripples bloom around motion" {
     let engine: Engine = Engine.new(6, 20)
     let f1: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[3;11H========\x1b[?2026l")
     engine.ingest(f1)
     let f2: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[3;10H========\x1b[?2026l")
     engine.ingest(f2)
     engine.finish()
-    let text: str = std.text.from_utf8_slice(engine.out.view_of())?
-    assert text.contains("========")
-    assert text.contains("48;2;")
     assert engine.frames >= 2
+    // ripples bloomed into the stream
+    let text: str = std.text.from_utf8_slice(engine.out.view_of())?
+    assert text.contains("48;2;")
+    // the train survives on screen; per-cell ripple tint splits glyph runs in
+    // the byte stream, so check the replayed screen (f1's trailing '=' at
+    // col 17 persists — the VT grid does not auto-clear — hence >= 8)
+    let replay: vt.Terminal = vt.Terminal.new(6, 20)
+    replay.feed(engine.out.view_of())
+    let s: Vec<CellSample> = sample_frame(replay, 6, 20)
+    let eqs: u64 = 0
+    let i: u64 = 0
+    while i < 120 {
+        if s[i].cp == 61 {
+            eqs += 1
+        }
+        i += 1
+    }
+    assert eqs >= 8
 }
 
 test "moving content spawns stronger ripples than static content" {
@@ -61,10 +76,18 @@ test "cmatrix-like burst without markers flushes per chunk" {
     engine.ingest(b1)
     let b2: Vec<u8> = std.bytes.of_str("\x1b[2d\x1b[3dXYZ")
     engine.ingest(b2)
-    let text: str = std.text.from_utf8_slice(engine.out.view_of())?
-    assert text.contains("abc")
-    assert text.contains("XYZ")
     assert engine.frames >= 2
+    // glyphs survive on the replayed screen ("abc" row 0 cols 0-2, "XYZ" row
+    // 2 cols 3-5; ripple tint may split them across byte-stream runs)
+    let replay: vt.Terminal = vt.Terminal.new(3, 8)
+    replay.feed(engine.out.view_of())
+    let s: Vec<CellSample> = sample_frame(replay, 3, 8)
+    assert s[0].cp == 97
+    assert s[1].cp == 98
+    assert s[2].cp == 99
+    assert s[2 * 8 + 3].cp == 88
+    assert s[2 * 8 + 4].cp == 89
+    assert s[2 * 8 + 5].cp == 90
 }
 
 test "cursor visibility passes through and restores" {
@@ -73,7 +96,15 @@ test "cursor visibility passes through and restores" {
     engine.ingest(b1)
     let text1: str = std.text.from_utf8_slice(engine.out.view_of())?
     assert text1.contains("\x1b[?25l")
-    assert text1.contains("hello")
+    // "hello" survives on the replayed screen (tint may split the byte runs)
+    let replay: vt.Terminal = vt.Terminal.new(2, 6)
+    replay.feed(engine.out.view_of())
+    let s: Vec<CellSample> = sample_frame(replay, 2, 6)
+    assert s[0].cp == 104
+    assert s[1].cp == 101
+    assert s[2].cp == 108
+    assert s[3].cp == 108
+    assert s[4].cp == 111
     engine.finish()
     let text2: str = std.text.from_utf8_slice(engine.out.view_of())?
     assert text2.contains("\x1b[?25h")
@@ -107,7 +138,7 @@ test "colored content keeps its colors" {
     assert is_green
 }
 
-test "ripple backgrounds never cover content" {
+test "ripple tint passes under content; glyphs and fg survive" {
     let engine: Engine = Engine.new(4, 12)
     let f1: Vec<u8> = std.bytes.of_str("\x1b[?2026h\x1b[2;4H####\x1b[?2026l")
     engine.ingest(f1)
@@ -120,16 +151,20 @@ test "ripple backgrounds never cover content" {
     let s: Vec<CellSample> = sample_frame(replay, 4, 12)
     let i: u64 = 0
     let n: u64 = 4 * 12
-    let has_hash: bool = false
+    let hashes: u64 = 0
+    let tinted: u64 = 0
     while i < n {
-        if s[i].bg != FG_DEFAULT {
-            // only whitespace may carry a ripple background
-            assert s[i].cp == 0
-        }
         if s[i].cp == 35 {
-            has_hash = true
+            hashes += 1
+            // ripples never touch the foreground
+            assert s[i].fg == FG_DEFAULT
+            if s[i].bg != FG_DEFAULT {
+                tinted += 1
+            }
         }
         i += 1
     }
-    assert has_hash
+    assert hashes == 5 // f1's col-6 '#' persists: the VT grid does not auto-clear
+    // rings sweep over content: glyph cells carry the tint underneath
+    assert tinted >= 1
 }

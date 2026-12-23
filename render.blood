@@ -99,6 +99,21 @@ pub fn style_attrs(st: vt.Style) -> u16 {
     a
 }
 
+/// Blend a ripple red (`ripple`) into an explicit cell background (`base`)
+/// with strength `t` (clamped to 0..1), per RGB channel.
+pub fn blend_bg(base: u32, ripple: u32, t: f64) -> u32 {
+    let a: f64 = if t > 1.0 { 1.0 } else { if t < 0.0 { 0.0 } else { t } }
+    let a255: u32 = (a * 255.0).to_u32()
+    let inv: u32 = 255 - a255
+    let br: u32 = (base >> 16) & 0xFF
+    let bg0: u32 = (base >> 8) & 0xFF
+    let bb: u32 = base & 0xFF
+    let rr: u32 = (ripple >> 16) & 0xFF
+    let rg: u32 = (ripple >> 8) & 0xFF
+    let rb: u32 = ripple & 0xFF
+    pack_rgb((br * inv + rr * a255) / 255, (bg0 * inv + rg * a255) / 255, (bb * inv + rb * a255) / 255)
+}
+
 /// Append `cp` to `out` as UTF-8.
 priv fn push_cp(mut out: std.bytes.Bytes, cp: u32) {
     if cp < 0x80 {
@@ -184,10 +199,12 @@ pub fn Renderer.mode_delta(r: Renderer, modes: vt.Modes) -> bool {
 
 /// Render one frame as a minimal diff against the last emitted screen.
 ///
-/// Original glyphs and their colors are reproduced exactly; blood ripple
-/// backgrounds are painted only onto whitespace cells, so the piped tool's
-/// output is never overwritten. Each frame is wrapped in DEC synchronized
-/// update markers to avoid tearing.
+/// Original glyphs, foreground colors and attributes are reproduced exactly;
+/// ripple backgrounds are painted wherever the field is strong enough —
+/// onto whitespace cells outright, and behind glyphs as a tint (blended when
+/// the cell carries an explicit background) — so the piped tool's text stays
+/// readable while rings sweep over it. Each frame is wrapped in DEC
+/// synchronized update markers to avoid tearing.
 pub fn Renderer.render_frame(mut r: Renderer, samples: [CellSample], intensity: [f64], modes: vt.Modes, mut out: std.bytes.Bytes) {
     out.push_str("\x1b[?2026h")
     if r.first_frame {
@@ -211,15 +228,21 @@ pub fn Renderer.render_frame(mut r: Renderer, samples: [CellSample], intensity: 
         }
         r.last_cursor_visible = modes.cursor_visible
     }
-    // effective target style per cell: ripple backgrounds only on whitespace
+    // effective target style per cell: ripple backgrounds paint whitespace
+    // outright and tint content cells (blended over explicit backgrounds)
     let n: u64 = r.rows * r.cols
     let t_style: Vec<u64> = Vec.with_capacity(n)
     let i: u64 = 0
     while i < n {
         let s: CellSample = samples[i]
         let bg: u32 = s.bg
-        if s.cp == 0 && s.width != 0 && intensity[i] > RIPPLE_THRESHOLD {
-            bg = ripple_packed(intensity[i])
+        let inten: f64 = intensity[i]
+        if s.width != 0 && inten > RIPPLE_THRESHOLD {
+            // snap to a discrete band so neighbouring cells paint identical
+            // colors and glyph runs coalesce instead of shattering per-cell
+            let snapped: f64 = snap_intensity(inten, RIPPLE_BANDS)
+            let red: u32 = ripple_packed(snapped)
+            bg = if s.bg == FG_DEFAULT { red } else { blend_bg(s.bg, red, snapped) }
         }
         t_style.push(s.fg.to_u64() | (bg.to_u64() << 32))
         i += 1
