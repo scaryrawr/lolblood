@@ -87,7 +87,10 @@ class Pipeline:
                 return
             if self.status is not None:
                 break
-        raise AssertionError(f"{message}; status={self.status}, bytes={len(self.output)}")
+        raise AssertionError(
+            f"{message}; status={self.status}, bytes={len(self.output)}, "
+            f"frames={self.output.count(FRAME_END)}"
+        )
 
     def raw(self):
         flags = termios.tcgetattr(self.fd)[3]
@@ -174,9 +177,12 @@ class PtyTests(unittest.TestCase):
         command = [editor, *arguments, "-c",
                    "autocmd TextChangedI * call writefile(getline(1, '$'), 'live.txt')",
                    "-c", "autocmd InsertLeave * call writefile(['normal'], 'normal.txt')",
+                   "-c", "autocmd VimEnter * call timer_start(0, {_-> writefile(['ready'], 'ready.txt')})",
                    "saved.txt"]
         pipe = self.pipeline(shlex.join(command))
-        pipe.until(lambda: pipe.raw() and pipe.output.count(FRAME_END) >= 2,
+        # A calm screen can produce only one changed frame; wait for the
+        # editor's event loop and its first rendered frame instead of two diffs.
+        pipe.until(lambda: pipe.raw() and FRAME_END in pipe.output and (self.cwd / "ready.txt").exists(),
                    "editor did not become interactive")
         pipe.type(b"iBlood is moving")
         live = self.cwd / "live.txt"
