@@ -55,12 +55,14 @@ priv struct Pointer {
     priv button: u8,
 }
 
-/// A separate, bounded observer of bytes already queued for the child. The
-/// shared terminal decoder handles split reports and shields pasted payloads.
+/// Decode for effects while forwarding original bytes. `sent` counts bytes
+/// already forwarded in a partial key, paste or control string.
 pub struct MouseWake {
     priv decoder: terminal.Decoder,
     priv bytes: std.bytes.Bytes,
     priv last: Option<Pointer>,
+    priv sent: u64 = 0,
+    pub deadline: u64 = 0,
 }
 
 pub fn MouseWake.new() -> MouseWake {
@@ -71,8 +73,37 @@ pub fn MouseWake.reset_drag(mut w: MouseWake) {
     w.last = .None
 }
 
-pub fn MouseWake.feed(mut w: MouseWake, data: [u8], modes: vt.Modes, cell_w: u32, cell_h: u32, now: u64, mut liquid: Liquid) {
-    w.decoder.form.pixels = modes.mouse_encoding is .SgrPixel
+/// A mouse report can interrupt a key. Find the last escape within the
+/// unforwarded span so the interrupted prefix still reaches the app.
+priv fn escape_start(bytes: [u8], from: u64, end: u64) -> u64 {
+    let start: u64 = end
+    while start > from {
+        start -= 1
+        if bytes[start] == 27 { return start }
+    }
+    end
+}
+
+priv fn possible_mouse_prefix(suffix: [u8]) -> bool {
+    if suffix.is_empty() || suffix[0] != 27 { return false }
+    if suffix.len() == 1 { return true }
+    suffix[1] == '[' && (suffix.len() == 2 || suffix[2] == '<')
+}
+
+pub fn MouseWake.expire(mut w: MouseWake, now: u64, mut child: std.bytes.Bytes) {
+    if w.deadline != 0 && now >= w.deadline {
+        child.push_bytes(w.bytes.view_range(w.sent, w.bytes.len()))
+        // A lone Escape has become a key. It cannot prefix the next report.
+        w.bytes.clear()
+        w.decoder = terminal.decoder()
+        w.sent = 0
+        w.deadline = 0
+    }
+}
+
+pub fn MouseWake.route(mut w: MouseWake, data: [u8], modes: vt.Modes, local: bool, cell_w: u32, cell_h: u32, now: u64, mut liquid: Liquid, mut child: std.bytes.Bytes) {
+    w.expire(now, mut child)
+    w.decoder.form.pixels = !local && modes.mouse_encoding is .SgrPixel
     w.decoder.form.w = cell_w
     w.decoder.form.h = cell_h
     w.bytes.push_bytes(data)
@@ -87,7 +118,15 @@ pub fn MouseWake.feed(mut w: MouseWake, data: [u8], modes: vt.Modes, cell_w: u32
         let event: terminal.Event = terminal.next_event_at(w.bytes.view_of(), mut w.decoder, false, now)
         if event is .None { break }
         if event is .Mouse { kind, button, col, row, sub_x, sub_y, .. } {
-            let valid: bool = !(modes.mouse_tracking is .None) && col.to_u64() < liquid.w && row.to_u64() < liquid.h / 2
+            if local && w.decoder.at > w.sent {
+                let start: u64 = escape_start(w.bytes.view_of(), w.sent, w.decoder.at)
+                let report: [u8] = w.bytes.view_range(start, w.decoder.at)
+                if report.len() >= 3 && possible_mouse_prefix(report) {
+                    child.push_bytes(w.bytes.view_range(w.sent, start))
+                    w.sent = w.decoder.at
+                }
+            }
+            let valid: bool = (local || !(modes.mouse_tracking is .None)) && col.to_u64() < liquid.w && row.to_u64() < liquid.h / 2
             if !valid || kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_LEAVE {
                 w.last = .None
             } else if kind == terminal.MOUSE_PRESS || kind == terminal.MOUSE_DRAG {
@@ -111,12 +150,27 @@ pub fn MouseWake.feed(mut w: MouseWake, data: [u8], modes: vt.Modes, cell_w: u32
             }
         }
     }
+    // Only a possible SGR prefix needs to wait for another read. Stream
+    // bracketed pastes immediately, even if the decoder retains their body.
+    let end: u64 = w.bytes.len()
+    if local && w.decoder.mode is .Key && end > w.decoder.at {
+        let start: u64 = escape_start(w.bytes.view_of(), std.num.max(w.sent, w.decoder.at), end)
+        if possible_mouse_prefix(w.bytes.view_range(start, end)) {
+            end = start
+        }
+    }
+    child.push_bytes(w.bytes.view_range(w.sent, end))
+    w.deadline = if end < w.bytes.len() { now + 25000000 } else { 0 }
+    w.sent = end - w.decoder.at
     terminal.decoder_compact(mut w.decoder, mut w.bytes)
     // The decoder normally drains long strings itself. This is a final bound
     // on observer storage only; no bytes in the forwarding queue are dropped.
-    if w.bytes.len() > 1048576 {
+    if w.bytes.len() > 1048576 + 16384 {
+        child.push_bytes(w.bytes.view_range(w.sent, w.bytes.len()))
         w.decoder = terminal.decoder()
         w.bytes.clear()
+        w.sent = 0
+        w.deadline = 0
         w.last = .None
     }
 }

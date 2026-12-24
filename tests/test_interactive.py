@@ -383,8 +383,9 @@ finally:
 
 
 class CommandTests(PtyTests):
-    def pipeline(self, producer, **options):
-        pipe = Pipeline(f"exec {shlex.quote(str(BINARY))} --drips 0 -- {producer}", self.cwd, **options)
+    def pipeline(self, producer, flags=(), **options):
+        command = shlex.join([str(BINARY), "--drips", "0", *flags, "--"])
+        pipe = Pipeline(f"exec {command} {producer}", self.cwd, **options)
         self.addCleanup(pipe.close)
         return pipe
 
@@ -451,6 +452,65 @@ Path('received').write_bytes(data)
         self.assertEqual((self.cwd / "received").read_bytes(), payload)
         self.assertGreater(pipe.output.count(FRAME_END), frames,
                            "mouse input did not animate the otherwise unchanged screen")
+
+    def test_shell_mouse_capture_and_tui_handoff(self):
+        source = r"""
+import os, tty
+from pathlib import Path
+tty.setraw(0)
+def read_until(end):
+    data = b''
+    while not data.endswith(end):
+        data += os.read(0, 4096)
+    return data
+os.write(1, b'Q\x1b[?2004h')
+shell = read_until(b'!')
+os.write(1, b'\x1b[?1000;1006h')
+app = read_until(b'M')
+os.write(1, b'\x1b[?1000;1006l')
+shell += read_until(b'\x1b')
+Path('shell').write_bytes(shell)
+Path('app').write_bytes(app)
+"""
+        pipe = self.python(source, flags=("--mouse", "always"))
+        pipe.until(lambda: pipe.mouse_modes == {1002, 1006} and b'Q' in pipe.output, "no shell capture")
+        pipe.mouse(0, 5, 8)
+        pipe.mouse(32, 7, 12)
+        pipe.mouse(0, 7, 12, release=True)
+        paste = b'\x1b[200~\x1b[<0;9;9M\x1b[201~'
+        pipe.type(paste + b'!')
+        pipe.until(lambda: pipe.mouse_modes == {1000, 1006}, "child mouse mode did not take over")
+        pipe.mouse(0, 5, 8)
+        pipe.until(lambda: pipe.mouse_modes == {1002, 1006}, "shell capture did not resume")
+        pipe.mouse(65, 5, 8)
+        pipe.escape()
+        pipe.finish()
+        self.assertEqual((self.cwd / 'shell').read_bytes(), paste + b'!\x1b')
+        self.assertEqual((self.cwd / 'app').read_bytes(), b'\x1b[<0;8;5M')
+
+    def test_echo_and_query_round_trips_outpace_slow_animation(self):
+        source = r"""
+import os, tty
+tty.setraw(0)
+os.write(1, b'Q')
+for _ in range(5):
+    key = os.read(0, 1)
+    os.write(1, b'\x1b[6n')
+    while os.read(0, 1) != b'R':
+        pass
+    os.write(1, key)
+assert os.read(0, 1) == b'!'
+"""
+        pipe = self.python(source, flags=("--fps", "5"))
+        pipe.until(lambda: b'Q' in pipe.output, "no prompt")
+        start = time.monotonic()
+        for key in (b'X', b'Y', b'V', b'W', b'Z'):
+            at = len(pipe.output)
+            pipe.type(key)
+            pipe.until(lambda: key in pipe.output[at:], f"missing echo of {key!r}")
+        self.assertLess(time.monotonic() - start, 0.5)
+        pipe.type(b'!')
+        pipe.finish()
 
     def test_kitty_keyboard_escape_is_encoded_and_mode_is_restored(self):
         source = """

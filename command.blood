@@ -104,6 +104,7 @@ priv fn command_loop(mut child: pty.Pty, mut eng: Engine) -> Option<u8> needs { 
     let wake: MouseWake = MouseWake.new()
     let frame_ns: u64 = 1000000000 / eng.opts.fps
     let next: u64 = std.sys.Clock.now()
+    let repaint: u64 = next
     let input_open: bool = true
     let child_registered: bool = true
     let input_registered: bool = true
@@ -116,7 +117,11 @@ priv fn command_loop(mut child: pty.Pty, mut eng: Engine) -> Option<u8> needs { 
             return .Some((128 + sig.number()).to_u8())
         }
         let now: u64 = std.sys.Clock.now()
-        let wait: u64 = if next > now { next - now } else { 0 }
+        wake.expire(now, mut to_child)
+        let deadline: u64 = next
+        if !eng.eof && eng.dirty && !eng.term.modes().sync_output { deadline = std.num.min(deadline, repaint) }
+        if wake.deadline != 0 { deadline = std.num.min(deadline, wake.deadline) }
+        let wait: u64 = if deadline > now { deadline - now } else { 0 }
         if !eng.eof {
             // Both directions use bounded queues and nonblocking partial
             // writes. A pasted megabyte cannot deadlock a chatty child.
@@ -136,7 +141,12 @@ priv fn command_loop(mut child: pty.Pty, mut eng: Engine) -> Option<u8> needs { 
                             std.sys.IoError { kind: .WouldBlock, .. } => 0,
                             _ => ?,
                         }
-                        if n > 0 { eng.push(output.view_of()) }
+                        if n > 0 {
+                            let local: bool = eng.local_mouse()
+                            eng.push(output.view_of())
+                            eng.ingest()
+                            if local != eng.local_mouse() { wake.reset_drag() }
+                        }
                         if child.is_eof() { eng.end_input() }
                     }
                     if event.writable && !to_child.is_empty() {
@@ -153,11 +163,20 @@ priv fn command_loop(mut child: pty.Pty, mut eng: Engine) -> Option<u8> needs { 
                     }
                     if n > 0 {
                         let bytes: [u8] = input[0..n.to_u64()]
-                        to_child.push_bytes(bytes)
-                        let ws: std.sys.Winsize = std.os.term_winsize(1) catch { std.os.Errno { .. } => std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 } }
-                        let cw: u32 = if ws.cols > 0 { ws.x_pixels.to_u32() / ws.cols.to_u32() } else { 0 }
-                        let ch: u32 = if ws.rows > 0 { ws.y_pixels.to_u32() / ws.rows.to_u32() } else { 0 }
-                        wake.feed(bytes, eng.term.modes(), cw, ch, now, mut eng.liquid)
+                        if eng.opts.mouse is .Off {
+                            to_child.push_bytes(bytes)
+                        } else {
+                            let modes: vt.Modes = eng.term.modes()
+                            let cw: u32 = 0
+                            let ch: u32 = 0
+                            if modes.mouse_encoding is .SgrPixel {
+                                let ws: std.sys.Winsize = std.os.term_winsize(1) catch { std.os.Errno { .. } => std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 } }
+                                if ws.cols > 0 { cw = ws.x_pixels.to_u32() / ws.cols.to_u32() }
+                                if ws.rows > 0 { ch = ws.y_pixels.to_u32() / ws.rows.to_u32() }
+                            }
+                            let local: bool = eng.local_mouse()
+                            wake.route(bytes, modes, local, cw, ch, std.sys.Clock.now(), mut eng.liquid, mut to_child)
+                        }
                     } else if n == 0 {
                         input_open = false
                         std.sys.Poll.deregister(mut poller, 0)?
@@ -178,13 +197,17 @@ priv fn command_loop(mut child: pty.Pty, mut eng: Engine) -> Option<u8> needs { 
                 wake.reset_drag()
             }
             eng.tick()
-            if !eng.eof && to_child.len() < PENDING_CAP {
-                to_child.push_bytes(eng.replies.view_of())
-                eng.replies.clear()
-            }
-            if !flush(mut eng) { return .Some(1) }
             next = t + frame_ns
+        } else if !eng.eof && eng.dirty && t >= repaint && !eng.term.modes().sync_output {
+            // Coalesce sustained PTY output without delaying the first echo.
+            eng.foreground()
+            repaint = t + 4000000
         }
+        if !eng.eof && to_child.len() < PENDING_CAP {
+            to_child.push_bytes(eng.replies.view_of())
+            eng.replies.clear()
+        }
+        if !flush(mut eng) { return .Some(1) }
     }
     .None
 }

@@ -42,6 +42,7 @@ COMMAND | lolblood [options]
 lolblood [options] -- COMMAND [args...]
 
   --fps N      frames per second, 5-120 (default 30)
+  --mouse MODE command mode: auto (default), always, or off
   --speed N    bulk text scrolls at about N lines per second (default 90) and
                speeds up while a backlog lasts
   --thickness N
@@ -62,12 +63,20 @@ lolblood [options] -- COMMAND [args...]
   belong to the app and are passed literally, without a shell. Put lolblood's
   options first, for example `lolblood --drips 0 -- nvim --clean file.txt`.
   Command mode requires a terminal on stdin and stdout.
-- **Click and drag through the liquid** in command mode: a press makes a
-  local splash, and dragging leaves a continuous wake, even if the app does
-  not redraw any text. The original input bytes still reach the app unchanged,
-  including mouse reports, keyboard shortcuts, and bracketed paste. Mouse
-  effects follow the app's requested reporting modes; lolblood does not turn
-  an app's normal text selection into unsolicited mouse input. Effects use
+- **Run an interactive shell** with `lolblood --mouse always -- fish`.
+  In command mode, typed text, cursor changes and terminal replies can update
+  between animation frames. `--fps` controls the liquid. The display still
+  uses the alternate screen and has no scrollback.
+- **Click and drag through the liquid** in command mode. A press makes a
+  splash and dragging leaves a wake, even when the app is idle. `--mouse auto`
+  follows the app's mouse settings. `--mouse always` also captures clicks and
+  drags when the app hasn't requested mouse input. In that case lolblood
+  consumes mouse reports (including wheel events) locally. For text selection
+  use your terminal's override, often Shift-drag. A standalone Escape may
+  wait up to 25 ms while lolblood checks for a split mouse report.
+  When a TUI enables mouse tracking, its requested protocols take over and
+  its mouse input passes through unchanged. `--mouse off` disables pointer
+  effects while preserving the app's mouse input. Effects use
   SGR mouse reports (including pixel coordinates when available), supported
   by Neovim and most modern mouse-aware TUIs, and honor `--splashiness`.
   Other mouse encodings are still passed through, without pointer effects.

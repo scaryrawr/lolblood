@@ -1,5 +1,28 @@
 namespace lolblood
 
+priv fn MouseWake.feed(mut w: MouseWake, data: [u8], modes: vt.Modes, cell_w: u32, cell_h: u32, now: u64, mut liquid: Liquid) {
+    let child: std.bytes.Bytes = std.bytes.Bytes.new()
+    w.route(data, modes, false, cell_w, cell_h, now, mut liquid, mut child)
+    assert child.view_of() == data
+}
+
+test "local mouse strips only reports and streams pasted lookalikes across reads" {
+    let l: Liquid = Liquid.with_tuning(20, 60, 1.0, 1.0, 0.0)
+    let w: MouseWake = MouseWake.new()
+    let child: std.bytes.Bytes = std.bytes.Bytes.new()
+    let paste: str = "\x1b[200~\x1b[<0;40;11M\x1b[201~"
+    for byte in std.bytes.of_str("a\x1b[<0;5;5M\x1b[<32;25;5M\x1b[<0;25;5m\x1b[<64;10;5M\x1b[A${paste}hé\x1b[999z\x1b") {
+        w.route([byte], vt.Modes.default(), true, 0, 0, 1, mut l, mut child)
+    }
+    assert child.to_str()? == "a\x1b[A${paste}hé\x1b[999z"
+    assert l.vel[l.at(15, 8)] > 0.0
+    assert l.vel[l.at(39, 20)] == 0.0
+    w.expire(30000000, mut child)
+    assert child.to_str()? == "a\x1b[A${paste}hé\x1b[999z\x1b"
+    w.route(std.bytes.of_str("\x1b[<0;5;5Mq"), vt.Modes.default(), true, 0, 0, 31000000, mut l, mut child)
+    assert child.to_str()?.ends_with("z\x1bq")
+}
+
 priv fn mouse_modes() -> vt.Modes {
     let modes: vt.Modes = vt.Modes.default()
     modes.set_mouse_tracking_bit(1002, true)
