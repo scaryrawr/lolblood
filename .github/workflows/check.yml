@@ -39,3 +39,9 @@ jobs:
           ./lolblood --version
           # stdout is not a terminal here, so the stream must come out untouched
           test "$(printf 'hello\nworld\n' | ./lolblood)" = "$(printf 'hello\nworld\n')"
+      - name: Install editors for interactive regressions
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y neovim vim
+      - name: Exercise interactive pipelines on a pseudo-terminal
+        run: python3 -m unittest discover -s tests -v

@@ -1,0 +1,72 @@
+namespace lolblood
+
+test "resize capability probes reach the real terminal without pretending to answer them" {
+    let term: vt.Terminal = vt.Terminal.new(50, 130)
+    let relay: ResizeRelay = ResizeRelay.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    term.feed_str("\x1b[?1049h\x1b[?2048$$p")
+    relay.sync(mut term, true, mut out)
+    assert out.to_str()? == "\x1b[?2048$$p"
+    out.clear()
+    // The real terminal's answer reaches the producer directly. When the
+    // producer enables reporting, the real terminal must see that too.
+    term.feed_str("\x1b[?2048h")
+    relay.sync(mut term, true, mut out)
+    assert out.to_str()? == "\x1b[?2048h"
+    out.clear()
+    // The emulator's synthetic dimension reply must not be printed, nor
+    // should each animation tick send another mode change.
+    relay.sync(mut term, true, mut out)
+    term.resize(40, 100)
+    relay.sync(mut term, true, mut out)
+    assert out.is_empty()
+    term.feed_str("\x1b[?2048l")
+    relay.sync(mut term, true, mut out)
+    assert out.to_str()? == "\x1b[?2048l"
+}
+
+test "split resize probes are relayed but queries inside titles are not" {
+    let term: vt.Terminal = vt.Terminal.new(50, 130)
+    let relay: ResizeRelay = ResizeRelay.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for byte in std.bytes.of_str("\x1b[?2048$$p") {
+        term.feed([byte])
+        relay.sync(mut term, true, mut out)
+    }
+    assert out.to_str()? == "\x1b[?2048$$p"
+    out.clear()
+    term.feed_str("\x1b]0;resize probe: [?2048$$p\x07")
+    relay.sync(mut term, true, mut out)
+    assert out.is_empty()
+}
+
+test "resize reporting is disabled when the producer ends or aborts" {
+    let e: Engine = Engine.new(6, 20, Options.default())
+    e.push(std.bytes.of_str("\x1b[?1049h\x1b[?2048h"))
+    e.tick()
+    assert e.out.to_str()?.contains("\x1b[?2048h")
+    e.out.clear()
+    e.end_input()
+    e.tick()
+    assert e.out.to_str()?.contains("\x1b[?2048l")
+
+    let aborted: Engine = Engine.new(6, 20, Options.default())
+    aborted.push(std.bytes.of_str("\x1b[?1049h\x1b[?2048h"))
+    aborted.tick()
+    aborted.out.clear()
+    aborted.abort()
+    assert aborted.out.to_str()?.starts_with("\x1b[?2048l")
+    assert aborted.out.to_str()?.ends_with("\x1b[?1049l")
+}
+
+test "plain text and unrelated terminal queries do not enable resize reporting" {
+    let term: vt.Terminal = vt.Terminal.new(50, 130)
+    let relay: ResizeRelay = ResizeRelay.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    term.feed_str("\x1b[?2048$$p\x1b[?2048h")
+    relay.sync(mut term, false, mut out)
+    assert out.is_empty()
+    term.feed_str("\x1b[c\x1b[6n\x1b[?2026$$p\x1b[?2048l")
+    relay.sync(mut term, true, mut out)
+    assert out.is_empty()
+}
