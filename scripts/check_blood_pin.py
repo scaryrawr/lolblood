@@ -16,7 +16,7 @@ def field(block, name):
     return match.group(1) if match else None
 
 
-def check(manifest, lock, workflow):
+def check(manifest, lock, compiler):
     dependencies = set()
     for block in re.findall(r"\bDep\s*\{([^{}]*)\}", manifest, re.DOTALL):
         if re.search(r"\bsource\s*:\s*\.Blood\b", block):
@@ -48,23 +48,23 @@ def check(manifest, lock, workflow):
     if len(versions) != 1:
         raise ValueError(f"Blood dependencies use different releases: {pins}")
 
-    urls = re.findall(
-        r'https://github\.com/anomalyco/blood/releases/download/[^\s"\']+', workflow
-    )
-    if len(urls) != 1:
-        raise ValueError("expected exactly one Blood release download URL in CI")
-    match = re.fullmatch(
-        rf"https://github\.com/anomalyco/blood/releases/download/v({VERSION})/"
-        rf"blood-({VERSION})-linux-x86_64\.tar\.gz",
-        urls[0],
-    )
-    if not match or match.group(1) != match.group(2):
-        raise ValueError(f"invalid or inconsistent CI compiler URL: {urls[0]}")
+    pins = {}
+    for line in compiler.splitlines():
+        match = re.fullmatch(r"(BLOOD_[A-Z0-9_]+)=([a-z0-9.]+)", line)
+        if not match or match.group(1) in pins:
+            raise ValueError(f"invalid or duplicate compiler pin: {line!r}")
+        pins[match.group(1)] = match.group(2)
+    required = {"BLOOD_VERSION", "BLOOD_SHA256_LINUX_X86_64", "BLOOD_SHA256_LINUX_ARM64", "BLOOD_SHA256_MACOS_ARM64"}
+    if pins.keys() != required or not re.fullmatch(VERSION, pins["BLOOD_VERSION"]):
+        raise ValueError("invalid compiler version or missing/extra compiler pins")
+    for name in required - {"BLOOD_VERSION"}:
+        if not re.fullmatch(r"[0-9a-f]{64}", pins[name]):
+            raise ValueError(f"invalid SHA-256 for {name}")
     dependency_version = next(iter(versions))
-    if match.group(1) != dependency_version:
+    if pins["BLOOD_VERSION"] != dependency_version:
         raise ValueError(
-            f"CI uses Blood {match.group(1)}, but package.lock uses {dependency_version}; "
-            "update the compiler URL and SHA-256 checksum in .github/workflows/check.yml"
+            f"CI uses Blood {pins['BLOOD_VERSION']}, but package.lock uses {dependency_version}; "
+            "update .github/blood-compiler.env and all three SHA-256 checksums"
         )
 
 
@@ -79,7 +79,7 @@ def staged(path):
 
 def main():
     try:
-        check(staged("package.blood"), staged("package.lock"), staged(".github/workflows/check.yml"))
+        check(staged("package.blood"), staged("package.lock"), staged(".github/blood-compiler.env"))
     except ValueError as error:
         print(f"Blood pin check: {error}", file=sys.stderr)
         return 1

@@ -178,8 +178,28 @@ git config --local hook.blood-pin.event pre-commit
 git config --local hook.blood-pin.command 'python3 scripts/check_blood_pin.py'
 ```
 
-The hook checks staged files, so stage both `package.lock` and the CI workflow
-when upgrading Blood. CI runs the same check even if the hook is not installed.
+The hook checks staged files, so stage both `package.lock` and
+`.github/blood-compiler.env` when upgrading Blood. Update all three compiler
+archive checksums from the Blood release. CI runs the same check even if the
+hook is not installed.
+
+## Releases
+
+Update the version in `package.blood` and `main.blood`, commit the changes,
+and push a matching tag such as `v0.1.0`. The release workflow checks those
+versions, builds and tests on native macOS arm64, Linux arm64 and Linux amd64
+runners, and publishes a GitHub release with automatically generated notes.
+Versions with a `-` suffix are marked as prereleases. The workflow can also be
+run manually from a branch to test the builds without publishing a release.
+
+Each release contains `lolblood-v<VERSION>-<platform>.tar.gz` for
+`macos-arm64`, `linux-arm64` and `linux-amd64`, plus `SHA256SUMS.txt`. Each
+archive contains the executable `lolblood` and `LICENSE` at its root. These
+stable names and checksums can be used by a future Homebrew formula. Linux
+binaries use the generic CPU baseline and are dynamically linked against the
+Ubuntu 24.04 runner's glibc (2.39); they are not intended for older glibc or
+musl systems. macOS binaries target macOS 15 or newer. Building macOS on its
+native runner avoids relying on an Apple SDK and linker on Linux.
 
 ## Limitations
 
