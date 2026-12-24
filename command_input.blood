@@ -107,7 +107,14 @@ pub fn MouseWake.route(mut w: MouseWake, data: [u8], modes: vt.Modes, local: boo
     w.decoder.form.w = cell_w
     w.decoder.form.h = cell_h
     w.bytes.push_bytes(data)
-    terminal.decoder_expire(mut w.decoder, now)
+    // The child has already received the paste opener. Backpressure can
+    // stall input indefinitely; only the terminator ends that framing.
+    // Keep the decoder's bounded overflow drain and split-marker handling.
+    if w.decoder.mode is .Paste { body, seen, .. } {
+        w.decoder.mode = .Paste { body, seen, deadline: std.u64.MAX }
+    } else {
+        terminal.decoder_expire(mut w.decoder, now)
+    }
     loop {
         // This is an observer, not a key handler: skip runs of ordinary text
         // in one scan. Do not skip inside paste/control strings or a split

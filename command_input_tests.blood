@@ -1,5 +1,21 @@
 namespace lolblood
 
+test "a delayed paste stays byte exact until its split terminator" {
+    let l: Liquid = Liquid.with_tuning(20, 60, 1.0, 1.0, 0.0)
+    let w: MouseWake = MouseWake.new()
+    let child: std.bytes.Bytes = std.bytes.Bytes.new()
+    let start: str = "\x1b[200~slow"
+    let click: str = "\x1b[<0;5;5M"
+    w.route(std.bytes.of_str(start), vt.Modes.default(), true, 0, 0, 1, mut l, mut child)
+    assert child.to_str()? == start
+    w.route(std.bytes.of_str("${click}\x1b[20"), vt.Modes.default(), true, 0, 0, 6000000000, mut l, mut child)
+    assert child.to_str()? == "${start}${click}\x1b[20"
+    assert l.energy() == 0.0
+    w.route(std.bytes.of_str("1~${click}q"), vt.Modes.default(), true, 0, 0, 12000000000, mut l, mut child)
+    assert child.to_str()? == "${start}${click}\x1b[201~q"
+    assert l.energy() > 0.0
+}
+
 priv fn MouseWake.feed(mut w: MouseWake, data: [u8], modes: vt.Modes, cell_w: u32, cell_h: u32, now: u64, mut liquid: Liquid) {
     let child: std.bytes.Bytes = std.bytes.Bytes.new()
     w.route(data, modes, false, cell_w, cell_h, now, mut liquid, mut child)
