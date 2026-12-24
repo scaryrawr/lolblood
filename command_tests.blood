@@ -1,5 +1,40 @@
 namespace lolblood
 
+test "initial Kitty push and cleanup share the outer alternate screen" {
+    let e: Engine = Engine.for_command(6, 20, Options.default())
+    let outer: vt.Terminal = vt.Terminal.new(6, 20)
+    outer.feed_str("\x1b[>2u")
+    e.push(std.bytes.of_str("\x1b[>1u\x1b[6n"))
+    e.ingest()
+    assert e.replies.to_str()? == "\x1b[1;1R"
+    e.push(std.bytes.of_str("prompt"))
+    e.tick()
+    outer.feed(e.out.view_of())
+    assert outer.is_alt_screen()
+    assert outer.kitty_flags().bits() == 1
+    e.out.clear()
+    e.abort()
+    outer.feed(e.out.view_of())
+    assert !outer.is_alt_screen()
+    assert outer.kitty_flags().bits() == 2
+}
+
+test "liquid redraws preserve the published cursor during synchronized output" {
+    let e: Engine = Engine.for_command(6, 20, Options.default())
+    e.push(std.bytes.of_str("prompt\x1b[2;4H"))
+    e.tick()
+    e.out.clear()
+    e.push(std.bytes.of_str("\x1b[?2026h\x1b[5;9H\x1b[?25l"))
+    e.rend.invalidate()
+    e.tick()
+    assert e.out.to_str()?.ends_with("\x1b[2;4H\x1b[?25h")
+    e.out.clear()
+    e.push(std.bytes.of_str("\x1b[?2026l"))
+    e.ingest()
+    e.foreground()
+    assert e.out.to_str()?.ends_with("\x1b[5;9H\x1b[?25l")
+}
+
 test "foreground draws and answers queries between liquid ticks" {
     let e: Engine = Engine.for_command(6, 20, Options.default())
     e.push(std.bytes.of_str("Q"))

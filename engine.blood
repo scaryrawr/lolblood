@@ -56,6 +56,7 @@ pub struct Engine {
     pub resize_relay: ResizeRelay,
     pub mouse_relay: MouseRelay,
     pub command_modes: CommandModes,
+    priv displayed_cursor: Option<vt.Cursor> = .None,
     pub command: bool,
     pub replies: std.bytes.Bytes,
     priv events: Vec<vt.Event>,
@@ -401,6 +402,11 @@ pub fn Engine.local_mouse(e: Engine) -> bool {
 
 priv fn Engine.relay_modes(mut e: Engine) {
     let interactive: bool = !e.eof && (e.command || e.term.is_alt_screen())
+    // Kitty keeps separate keyboard stacks per screen. A child may request
+    // encoding before drawing anything, then wait for an encoded keystroke.
+    if e.command && interactive && !e.opened && (e.local_mouse() || e.term.kitty_flags().bits() != 0) {
+        e.open()
+    }
     let modes: vt.Modes = e.term.modes()
     if e.local_mouse() {
         modes = vt.Modes.default()
@@ -427,7 +433,7 @@ priv fn Engine.paint(mut e: Engine, animate: bool) {
     } else if e.dirty {
         e.hold += 1
     }
-    if !e.opened && (e.content || (e.local_mouse() && !e.eof)) { e.open() }
+    if !e.opened && e.content { e.open() }
     if !e.command { e.relay_modes() }
     if e.opened {
         if animate {
@@ -437,11 +443,14 @@ priv fn Engine.paint(mut e: Engine, animate: bool) {
         }
         if animate || e.pixels.is_empty() { e.liquid.shade(e.alpha, mut e.pixels) }
         e.rend.render(e.cur, e.pixels, e.graphemes, mut e.out)
-        if e.command && !e.eof && !held {
-            let cursor: vt.Cursor = e.term.cursor()
-            e.out.push_str("\x1b[${cursor.row + 1};${cursor.col + 1}H")
-            e.out.push_str(if cursor.visible { "\x1b[?25h" } else { "\x1b[?25l" })
-            e.rend.pos_known = false
+        if e.command && !e.eof {
+            // The liquid moves the host cursor even when the child frame is held.
+            if !held { e.displayed_cursor = .Some(e.term.cursor()) }
+            if e.displayed_cursor is .Some(cursor) {
+                e.out.push_str("\x1b[${cursor.row + 1};${cursor.col + 1}H")
+                e.out.push_str(if cursor.visible { "\x1b[?25h" } else { "\x1b[?25l" })
+                e.rend.pos_known = false
+            }
         }
     }
 }
