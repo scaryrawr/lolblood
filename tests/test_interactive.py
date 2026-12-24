@@ -28,6 +28,7 @@ BINARY = ROOT / "lolblood"
 FRAME_END = b"\x1b[?2026l"
 RESIZE_CONTROL = re.compile(rb"\x1b\[\?2048(?:\$p|h|l)")
 MOUSE_CONTROL = re.compile(rb"\x1b\[\?(9|1000|1002|1003|1005|1006|1015|1016)(h|l)")
+KITTY_CONTROL = re.compile(rb"\x1b\[([><=])([0-9;]*)u")
 
 
 class Pipeline:
@@ -54,6 +55,8 @@ class Pipeline:
         self.mouse_modes = set()
         self.mouse_at = 0
         self.protocol_at = 0
+        self.kitty_at = 0
+        self.kitty_stack = []
         os.write(ready_write, b"x")
         os.close(ready_write)
 
@@ -69,6 +72,28 @@ class Pipeline:
                         self.mouse_modes.discard(mode)
                     self.mouse_at = match.end()
                 self.mouse_at = max(self.mouse_at, len(self.output) - 16)
+                for match in KITTY_CONTROL.finditer(self.output, self.kitty_at):
+                    operation, params = match.groups()
+                    values = [int(value) if value else 0 for value in params.split(b";")]
+                    if operation == b">":
+                        self.kitty_stack.append(values[0])
+                    elif operation == b"<":
+                        count = values[0] or 1
+                        del self.kitty_stack[max(0, len(self.kitty_stack) - count):]
+                    else:
+                        current = self.kitty_stack[-1] if self.kitty_stack else 0
+                        mode = values[1] if len(values) > 1 else 1
+                        flags = values[0]
+                        if mode == 2:
+                            flags |= current
+                        elif mode == 3:
+                            flags = current & ~flags
+                        if self.kitty_stack:
+                            self.kitty_stack[-1] = flags
+                        else:
+                            self.kitty_stack.append(flags)
+                    self.kitty_at = match.end()
+                self.kitty_at = max(self.kitty_at, len(self.output) - 32)
                 if self.terminal_replies:
                     self.respond_to_resize_controls()
             except OSError as error:
@@ -125,6 +150,11 @@ class Pipeline:
     def type(self, data):
         os.write(self.fd, data)
 
+    def escape(self):
+        # Kitty's disambiguation mode encodes Escape as CSI 27 u.
+        flags = self.kitty_stack[-1] if self.kitty_stack else 0
+        self.type(b"\x1b[27u" if flags & 1 else b"\x1b")
+
     def mouse(self, button, row, col, release=False):
         # Generate reports only after the real terminal received the app's
         # tracking and SGR requests, rather than hiding a missing relay.
@@ -143,6 +173,8 @@ class Pipeline:
             raise AssertionError("alternate screen was not restored")
         if self.mouse_modes:
             raise AssertionError(f"mouse modes leaked into the shell: {self.mouse_modes}")
+        if self.kitty_stack:
+            raise AssertionError(f"Kitty keyboard modes leaked into the shell: {self.kitty_stack}")
 
     def close(self):
         # Closing the master releases writers blocked on a full PTY before
@@ -184,11 +216,13 @@ class PtyTests(unittest.TestCase):
         # editor's event loop and its first rendered frame instead of two diffs.
         pipe.until(lambda: pipe.raw() and FRAME_END in pipe.output and (self.cwd / "ready.txt").exists(),
                    "editor did not become interactive")
+        frames = pipe.output.count(FRAME_END)
         pipe.type(b"iBlood is moving")
         live = self.cwd / "live.txt"
-        pipe.until(lambda: live.exists() and live.read_bytes() == b"Blood is moving\n",
+        pipe.until(lambda: live.exists() and live.read_bytes() == b"Blood is moving\n"
+                   and pipe.output.count(FRAME_END) > frames,
                    "typing was not delivered immediately")
-        pipe.type(b"\x1b")
+        pipe.escape()
         # Wait for the actual mode transition, not liquid-only frames (a calm
         # pool may legitimately render no diff for several ticks).
         pipe.until(lambda: (self.cwd / "normal.txt").exists(), "Escape did not leave insert mode")
@@ -417,6 +451,24 @@ Path('received').write_bytes(data)
         self.assertEqual((self.cwd / "received").read_bytes(), payload)
         self.assertGreater(pipe.output.count(FRAME_END), frames,
                            "mouse input did not animate the otherwise unchanged screen")
+
+    def test_kitty_keyboard_escape_is_encoded_and_mode_is_restored(self):
+        source = """
+import os, tty
+from pathlib import Path
+tty.setraw(0)
+os.write(1, b'\x1b[?1049h\x1b[>1uREADY')
+data = b''
+while not data.endswith(b'u'):
+    data += os.read(0, 100)
+Path('received').write_bytes(data)
+os.write(1, b'\x1b[<u')
+"""
+        pipe = self.python(source)
+        pipe.until(lambda: pipe.kitty_stack == [1], "Kitty keyboard mode was not mirrored")
+        pipe.escape()
+        pipe.finish()
+        self.assertEqual((self.cwd / "received").read_bytes(), b"\x1b[27u")
 
     def test_large_paste_and_busy_output_do_not_deadlock(self):
         size = 1024 * 1024
