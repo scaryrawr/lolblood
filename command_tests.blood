@@ -1,5 +1,86 @@
 namespace lolblood
 
+test "initial Kitty push and cleanup share the outer alternate screen" {
+    let e: Engine = Engine.for_command(6, 20, Options.default())
+    let outer: vt.Terminal = vt.Terminal.new(6, 20)
+    outer.feed_str("\x1b[>2u")
+    e.push(std.bytes.of_str("\x1b[>1u\x1b[6n"))
+    e.ingest()
+    assert e.replies.to_str()? == "\x1b[1;1R"
+    e.push(std.bytes.of_str("prompt"))
+    e.tick()
+    outer.feed(e.out.view_of())
+    assert outer.is_alt_screen()
+    assert outer.kitty_flags().bits() == 1
+    e.out.clear()
+    e.abort()
+    outer.feed(e.out.view_of())
+    assert !outer.is_alt_screen()
+    assert outer.kitty_flags().bits() == 2
+}
+
+test "liquid redraws preserve the published cursor during synchronized output" {
+    let e: Engine = Engine.for_command(6, 20, Options.default())
+    e.push(std.bytes.of_str("prompt\x1b[2;4H"))
+    e.tick()
+    e.out.clear()
+    e.push(std.bytes.of_str("\x1b[?2026h\x1b[5;9H\x1b[?25l"))
+    e.rend.invalidate()
+    e.tick()
+    assert e.out.to_str()?.ends_with("\x1b[2;4H\x1b[?25h")
+    e.out.clear()
+    e.push(std.bytes.of_str("\x1b[?2026l"))
+    e.ingest()
+    e.foreground()
+    assert e.out.to_str()?.ends_with("\x1b[5;9H\x1b[?25l")
+}
+
+test "foreground draws and answers queries between liquid ticks" {
+    let e: Engine = Engine.for_command(6, 20, Options.default())
+    e.push(std.bytes.of_str("Q"))
+    e.ingest()
+    e.foreground()
+    assert e.out.to_str()?.contains("Q")
+    assert e.frames == 0
+    e.tick()
+    e.out.clear()
+    e.push(std.bytes.of_str("\x1b[?2026hZ\x1b[6n"))
+    e.ingest()
+    assert e.replies.to_str()? == "\x1b[1;3R"
+    for _ in 0..12 { e.foreground() }
+    assert e.hold == 0
+    assert e.out.is_empty()
+    e.push(std.bytes.of_str("\x1b[?2026l"))
+    e.ingest()
+    e.foreground()
+    assert e.out.to_str()?.contains("Z")
+    assert e.frames == 1
+}
+
+test "mouse capture is opt in and yields to child tracking and encoding" {
+    assert Options.default().mouse is .Auto
+    assert parse_args(["--mouse", "off"]).opts.mouse is .Off
+    assert parse_args(["--mouse", "bad"]).error != ""
+    assert parse_args(["--mouse"]).error != ""
+    let e: Engine = Engine.for_command(6, 20, parse_args(["--mouse", "always"]).opts)
+    e.tick()
+    assert e.local_mouse()
+    assert e.out.to_str()?.contains("\x1b[?1002h\x1b[?1006h")
+    e.out.clear()
+    e.push(std.bytes.of_str("\x1b[?1000h"))
+    e.ingest()
+    assert !e.local_mouse()
+    assert e.out.to_str()? == "\x1b[?1000h\x1b[?1002l\x1b[?1006l"
+    e.out.clear()
+    e.push(std.bytes.of_str("\x1b[?1000l"))
+    e.ingest()
+    assert e.local_mouse()
+    assert e.out.to_str()? == "\x1b[?1000l\x1b[?1002h\x1b[?1006h"
+    e.out.clear()
+    e.abort()
+    assert e.out.to_str()?.starts_with("\x1b[?1002l\x1b[?1006l")
+}
+
 test "child exits preserve normal codes and distinguish signal exits" {
     assert child_exit_code(.Exited(0)) == 0
     assert child_exit_code(.Exited(42)) == 42

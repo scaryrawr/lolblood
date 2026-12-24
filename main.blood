@@ -13,11 +13,13 @@ the alternate screen over a red liquid that ripples where the output moves.
 When the stream ends the pool drains and the terminal is handed back; plain
 text is then written out as the program wrote it. When stdout is not a
 terminal the stream is copied through untouched.
-Command mode launches a TUI in its own terminal, forwards input unchanged,
-and adds liquid splashes at mouse clicks and wakes along drags.
+Command mode launches a shell or TUI in its own terminal. Foreground updates
+run independently of the liquid frame rate.
 
 options:
   --fps N      frames per second (5-120, default 30)
+  --mouse MODE command mode: follow app (auto, default), capture clicks and
+               drags even at a shell prompt (always), or disable effects (off)
   --speed N    bulk text scrolls at about N lines per second (default 90) and
                speeds up while a backlog lasts
   --thickness N
@@ -114,6 +116,15 @@ pub fn parse_args(args: [str]) -> Cli {
             cli.opts.flat = true
         } else if a == "--no-pace" {
             cli.opts.pace = false
+        } else if a == "--mouse" {
+            i += 1
+            let mode: str = if i < args.len() { args[i] } else { "" }
+            match mode {
+                "auto" => cli.opts.mouse = .Auto,
+                "always" => cli.opts.mouse = .Always,
+                "off" => cli.opts.mouse = .Off,
+                _ => cli.error = "--mouse needs auto, always or off",
+            }
         } else if a == "--fps" {
             i += 1
             let n: u64 = number_arg(args, i)
