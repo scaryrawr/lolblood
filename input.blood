@@ -1,0 +1,54 @@
+namespace lolblood
+
+/// Only inspect termios here; raw mode and abnormal-exit restoration belong
+/// to Blood's terminal guard. The C shim keeps platform layouts out of Blood.
+pub extern service InputTty {
+    fn needs_raw(fd: i32) -> i32 = "lolblood_tty_needs_raw";
+}
+
+/// The producer still reads keys directly from the controlling terminal.
+/// Some programs (Neovim with piped stdout) leave it canonical and echoing;
+/// only supply raw mode for those, never save and later restore Vim's raw mode.
+pub struct Keyboard {
+    priv attempted: bool,
+    priv owned: bool,
+}
+
+pub fn Keyboard.new() -> Keyboard {
+    Keyboard { attempted: false, owned: false }
+}
+
+pub fn Keyboard.restore(mut k: Keyboard) needs { std.os.Libc, std.sys.Stdio } {
+    if k.owned {
+        let err: i32 = std.os.term_exit_finish_for(1, 1)
+        if err != 0 {
+            std.sys.Stdio.eprintln("lolblood: could not restore keyboard mode")
+        }
+        k.owned = false
+    }
+}
+
+/// Enter only after the producer enters its alternate screen, not for plain
+/// text. Restore at EOF or when it leaves, before the pool starts draining.
+pub fn Keyboard.sync(mut k: Keyboard, active: bool) needs { std.os.Libc, std.sys.Stdio, InputTty } {
+    if !active {
+        k.restore()
+        k.attempted = false
+        return
+    }
+    if k.attempted {
+        return
+    }
+    k.attempted = true
+    let needed: i32 = InputTty.needs_raw(1)
+    if needed == 0 {
+        return
+    }
+    // stdout refers to the same terminal as the producer's stdin. Do not
+    // read it here: the producer, not lolblood, must receive the keys.
+    if needed < 0 || std.os.term_exit_enter_raw(1, 1) != 0 {
+        std.sys.Stdio.eprintln("lolblood: could not enable immediate keyboard input")
+        return
+    }
+    k.owned = true
+}

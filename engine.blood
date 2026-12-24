@@ -49,6 +49,7 @@ pub struct Engine {
     pub cols: u64,
     pub opts: Options,
     pub term: vt.Terminal,
+    pub resize_relay: ResizeRelay,
     pub liquid: Liquid,
     pub rend: Renderer,
     pub cur: Vec<CellSample>,
@@ -94,6 +95,7 @@ pub fn Engine.new(rows: u64, cols: u64, opts: Options) -> Engine {
         cols: cols,
         opts: opts,
         term: term,
+        resize_relay: ResizeRelay.new(),
         liquid: liquid,
         rend: Renderer.new(rows, cols, opts.flat, opts.threshold),
         cur: blank_samples(rows, cols),
@@ -294,6 +296,7 @@ priv fn Engine.open(mut e: Engine) {
 /// Hand the real terminal back: default pen, wrap and cursor restored, primary
 /// screen showing.
 priv fn Engine.close(mut e: Engine) {
+    e.resize_relay.close(mut e.out)
     if e.opened {
         e.out.push_str("\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
         e.opened = false
@@ -365,6 +368,8 @@ pub fn Engine.tick(mut e: Engine) {
     if !e.opened && e.content {
         e.open()
     }
+    let interactive: bool = !e.eof && e.term.is_alt_screen()
+    e.resize_relay.sync(mut e.term, interactive, mut e.out)
     if e.opened {
         e.liquid.ambient()
         e.liquid.step()

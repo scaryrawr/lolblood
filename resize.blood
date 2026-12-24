@@ -1,0 +1,43 @@
+namespace lolblood
+
+/// A pipe has no winsize ioctl. Relay Neovim's in-band resize negotiation to
+/// the real terminal; its replies go straight to the producer's tty stdin.
+/// Never advertise the emulator's support as the real terminal's support.
+pub struct ResizeRelay {
+    priv enabled: bool,
+    priv events: Vec<vt.Event>,
+}
+
+pub fn ResizeRelay.new() -> ResizeRelay {
+    ResizeRelay { enabled: false, events: [] }
+}
+
+pub fn ResizeRelay.close(mut r: ResizeRelay, mut out: std.bytes.Bytes) {
+    if r.enabled {
+        out.push_str("\x1b[?2048l")
+        r.enabled = false
+    }
+}
+
+/// Use parsed VT events rather than scanning raw bytes: queries can span pipe
+/// reads, and query-shaped text inside an OSC/DCS string is not a request.
+pub fn ResizeRelay.sync(mut r: ResizeRelay, mut term: vt.Terminal, active: bool, mut out: std.bytes.Bytes) {
+    term.drain_events(mut r.events)
+    if active {
+        for event in r.events {
+            if event is .Reply(reply) {
+                if std.bytes.eq(reply.view_of(), std.bytes.of_str("\x1b[?2048;2$$y")) || std.bytes.eq(reply.view_of(), std.bytes.of_str("\x1b[?2048;1$$y")) {
+                    out.push_str("\x1b[?2048$$p")
+                }
+            }
+        }
+    }
+    r.events.clear()
+    let enabled: bool = active && term.modes().in_band_resize
+    if enabled && !r.enabled {
+        out.push_str("\x1b[?2048h")
+        r.enabled = true
+    } else if !enabled {
+        r.close(mut out)
+    }
+}

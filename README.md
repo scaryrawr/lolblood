@@ -7,6 +7,7 @@ fills with a pool of blood that ripples wherever the output moves.
 sl -a | lolblood
 cmatrix | lolblood
 vim | lolblood
+nvim | lolblood
 cat some-huge-file | lolblood
 ```
 
@@ -57,7 +58,13 @@ COMMAND | lolblood [options]
   your terminal comes back as it was.
 - **Interactive programs** work too: your keys still go to the program, and
   every keystroke ripples the pool. vim warns `Output is not to a terminal`,
-  waits a second and carries on.
+  waits a second and carries on. Neovim works with the same pipe syntax:
+  lolblood supplies raw keyboard mode when a full-screen program leaves the
+  terminal line-buffered, and restores it when the program leaves or exits.
+  Programs that already manage raw mode (like vim) keep ownership of it.
+  For Neovim's dimensions and live resizing, lolblood relays in-band resize
+  negotiation (`?2048`) to your terminal; the terminal's size reports go
+  directly to Neovim's keyboard input.
 - **Plain text** (`cat`, `git log`, build output) is paced so it scrolls where
   you can watch it: a backlog is spread over about eight seconds, never slower
   than `--speed`, and a screenful or less appears at once. After the show the
@@ -133,6 +140,7 @@ blood build                        # -> ./lolblood
 sl -a | ./lolblood
 cmatrix | blood run -- --fps 20    # or straight from source
 blood test
+python3 -m unittest discover -s tests -v  # PTY regressions; nvim/vim if installed
 ```
 
 ## Limitations
@@ -142,6 +150,9 @@ blood test
   lot: cmatrix on a 255x52 terminal is about 2 MB/s at the default 30 fps and
   roughly half that at `--fps 15`.
 - Input must come through a pipe; a terminal on stdin is refused.
+- Neovim and the host terminal must both support in-band resize reports for
+  automatic dimensions through a pipe. Older combinations may fall back to
+  80×24: stdout is a pipe, so Neovim cannot query its terminal size with ioctl.
 
 ## Regenerating the GIFs
 

@@ -149,9 +149,14 @@ pub fn parse_args(args: [str]) -> Cli {
 }
 
 /// Write the engine's pending output. `false` means stdout is gone.
-priv fn flush(mut eng: Engine) -> bool needs { std.sys.Stdio } {
+priv fn flush(mut eng: Engine) -> bool needs { std.sys.Stdio, std.os.Libc } {
     if eng.out.len() == 0 {
         return true
+    }
+    // The producer can change the shared tty's file flags after startup
+    // (Neovim does this when it starts reading keys).
+    if !block_stdout() {
+        return false
     }
     let ok: bool = std.sys.Stdio.write_out_or_broken_pipe(eng.out.view_of()) catch { std.sys.IoError { .. } => false }
     eng.out.clear()
@@ -208,7 +213,7 @@ priv fn passthrough() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
 /// The show: read the pipe whenever it has data, tick the engine at the frame
 /// rate, follow the window's size, and leave the terminal in order however it
 /// ends.
-priv fn run(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Poll, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+priv fn run(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Poll, std.sys.Signals, std.sys.Clock, InputTty } fails { std.sys.IoError } {
     if !block_stdout() {
         std.sys.Stdio.eprintln("lolblood: could not make the terminal blocking; output may be cut short")
     }
@@ -224,6 +229,8 @@ priv fn run(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc
     let watched: Vec<std.sys.Signal> = [.Int, .Term, .Hup, .Quit]
     let watcher: std.sys.SignalWatcher = std.sys.Signals.open(watched)?
     defer close_watcher(move watcher)
+    let keyboard: Keyboard = Keyboard.new()
+    defer keyboard.restore()
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
     let inp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
     let frame_ns: u64 = 1000000000 / opts.fps
@@ -263,6 +270,7 @@ priv fn run(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc
                 let now_size: Size = detect_size()
                 eng.resize(now_size.rows, now_size.cols)
                 eng.tick()
+                keyboard.sync(!eng.eof && eng.term.is_alt_screen())
                 next += frame_ns
                 if next < t {
                     next = t + frame_ns
@@ -303,5 +311,5 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Pol
     if !std.sys.Stdio.is_tty(1) {
         return passthrough()?
     }
-    run(cli.opts)?
+    provide { InputTty } { run(cli.opts)? }
 }
