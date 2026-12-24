@@ -189,8 +189,9 @@ Update the version in `package.blood` and `main.blood`, commit the changes,
 and push a matching tag such as `v0.1.0`. The release workflow checks those
 versions, builds and tests on native macOS arm64, Linux arm64 and Linux amd64
 runners, and publishes a GitHub release with automatically generated notes.
-Versions with a `-` suffix are marked as prereleases. The workflow can also be
-run manually from a branch to test the builds without publishing a release.
+Versions with a `-` suffix are marked as prereleases. Pull requests also run the
+builds without publishing; after the workflow is on the default branch it can
+be run manually from a branch as well.
 
 Each release contains `lolblood-v<VERSION>-<platform>.tar.gz` for
 `macos-arm64`, `linux-arm64` and `linux-amd64`, plus `SHA256SUMS.txt`. Each
