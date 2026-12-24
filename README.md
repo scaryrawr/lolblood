@@ -170,6 +170,17 @@ blood test
 python3 -m unittest discover -s tests -v  # PTY regressions; nvim/vim if installed
 ```
 
+To catch a mismatched Blood compiler and dependency release before committing,
+configure the pre-commit hook once per clone (Git 2.54 or later):
+
+```sh
+git config --local hook.blood-pin.event pre-commit
+git config --local hook.blood-pin.command 'python3 scripts/check_blood_pin.py'
+```
+
+The hook checks staged files, so stage both `package.lock` and the CI workflow
+when upgrading Blood. CI runs the same check even if the hook is not installed.
+
 ## Limitations
 
 - Truecolor only: there is no 256- or 16-color fallback.
