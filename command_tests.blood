@@ -1,0 +1,60 @@
+namespace lolblood
+
+test "child exits preserve normal codes and distinguish signal exits" {
+    assert child_exit_code(.Exited(0)) == 0
+    assert child_exit_code(.Exited(42)) == 42
+    assert child_exit_code(.Signaled(15)) == 143
+    assert child_exit_code(.Unknown) == 1
+}
+
+test "command output uses PTY newline semantics and is never paced or replayed" {
+    let e: Engine = Engine.for_command(6, 20, Options.default())
+    e.push(std.bytes.of_str("abc\nz\r\nnext"))
+    e.tick()
+    // Bare LF preserves the column; CRLF returns to the left exactly once.
+    assert e.term.row_text(1).starts_with("   z")
+    assert e.term.row_text(2).starts_with("next")
+    assert !e.opts.pace
+    assert !e.raw_ok
+    assert e.raw.is_empty()
+    e.push(std.bytes.of_str("\x1bcabc\nz"))
+    e.tick()
+    assert e.term.row_text(1).starts_with("   z")
+}
+
+test "command queries reply to the child rather than being printed or relayed" {
+    let e: Engine = Engine.for_command(6, 20, Options.default())
+    e.push(std.bytes.of_str("\x1b[?1049h\x1b[3;5H\x1b[6n\x1b[18t\x1b[?2048$$p"))
+    e.tick()
+    let replies: str = e.replies.to_str()?
+    assert replies.contains("\x1b[3;5R")
+    assert replies.contains("\x1b[8;6;20t")
+    assert replies.contains("\x1b[?2048;2$$y")
+    assert !e.out.to_str()?.contains("\x1b[?2048$$p")
+    assert !e.out.to_str()?.contains("\x1b[3;5R")
+}
+
+test "command input protocols mirror child state and clean up without repeating changes" {
+    let e: Engine = Engine.for_command(6, 20, Options.default())
+    e.push(std.bytes.of_str("\x1b[?1049h\x1b[?1;1004;2004h\x1b=\x1b[>4;2m\x1b[>3u"))
+    e.tick()
+    let first: str = e.out.to_str()?
+    assert first.contains("\x1b[?1h")
+    assert first.contains("\x1b[?1004h")
+    assert first.contains("\x1b[?2004h")
+    assert first.contains("\x1b=")
+    assert first.contains("\x1b[>4;2m")
+    assert first.contains("\x1b[>3u")
+    e.out.clear()
+    e.tick()
+    assert !e.out.to_str()?.contains("\x1b[>3u")
+    e.out.clear()
+    e.abort()
+    let closed: str = e.out.to_str()?
+    assert closed.contains("\x1b[?1l")
+    assert closed.contains("\x1b[?1004l")
+    assert closed.contains("\x1b[?2004l")
+    assert closed.contains("\x1b>")
+    assert closed.contains("\x1b[>4;0m")
+    assert closed.contains("\x1b[<u")
+}

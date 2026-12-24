@@ -1,0 +1,85 @@
+namespace lolblood
+
+test "mouse tracking and encoding modes reach the real terminal without repeated writes" {
+    let term: vt.Terminal = vt.Terminal.new(6, 20)
+    let relay: MouseRelay = MouseRelay.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let enable: [u64; 8] = [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016]
+    for mode in enable {
+        term.feed_str("\x1b[?${mode}h")
+        relay.sync(term.modes(), true, mut out)
+        assert out.to_str()? == "\x1b[?${mode}h"
+        out.clear()
+        relay.sync(term.modes(), true, mut out)
+        assert out.is_empty()
+    }
+    let disable: [u64; 8] = [1003, 1002, 1000, 9, 1016, 1006, 1015, 1005]
+    for mode in disable {
+        term.feed_str("\x1b[?${mode}l")
+        relay.sync(term.modes(), true, mut out)
+        assert out.to_str()? == "\x1b[?${mode}l"
+        out.clear()
+    }
+}
+
+test "split mouse controls are parsed but controls inside terminal strings are not relayed" {
+    let term: vt.Terminal = vt.Terminal.new(6, 20)
+    let relay: MouseRelay = MouseRelay.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for byte in std.bytes.of_str("\x1b[?1002;1006h") {
+        term.feed([byte])
+        relay.sync(term.modes(), true, mut out)
+    }
+    assert out.to_str()? == "\x1b[?1002h\x1b[?1006h"
+    out.clear()
+    term.feed_str("\x1b]0;mouse: [?1003h\x07\x1bP$$qmouse: [?1016h\x1b\\")
+    relay.sync(term.modes(), true, mut out)
+    assert out.is_empty()
+    term.feed_str("\x1bc")
+    relay.sync(term.modes(), true, mut out)
+    assert out.to_str()? == "\x1b[?1002l\x1b[?1006l"
+}
+
+test "mouse modes are disabled when leaving fullscreen and restored on reentry" {
+    let e: Engine = Engine.new(6, 20, Options.default())
+    e.push(std.bytes.of_str("\x1b[?1049h\x1b[?1002;1006h"))
+    e.tick()
+    assert e.out.to_str()?.contains("\x1b[?1002h\x1b[?1006h")
+    e.out.clear()
+    e.push(std.bytes.of_str("\x1b[?1049l"))
+    e.tick()
+    assert e.out.to_str()?.contains("\x1b[?1002l\x1b[?1006l")
+    e.out.clear()
+    e.push(std.bytes.of_str("\x1b[?1049h"))
+    e.tick()
+    assert e.out.to_str()?.contains("\x1b[?1002h\x1b[?1006h")
+}
+
+test "EOF disables mouse reports before draining and abort disables them before restoring the screen" {
+    let e: Engine = Engine.new(6, 20, Options.default())
+    e.push(std.bytes.of_str("\x1b[?1049h\x1b[?1000;1006h"))
+    e.tick()
+    e.out.clear()
+    e.end_input()
+    e.tick()
+    assert e.out.to_str()?.starts_with("\x1b[?1000l\x1b[?1006l")
+    assert !e.finished()
+
+    let aborted: Engine = Engine.new(6, 20, Options.default())
+    aborted.push(std.bytes.of_str("\x1b[?1049h\x1b[?1003;1016h"))
+    aborted.tick()
+    aborted.out.clear()
+    aborted.abort()
+    assert aborted.out.to_str()?.starts_with("\x1b[?1003l\x1b[?1016l")
+    assert aborted.out.to_str()?.ends_with("\x1b[?1049l")
+}
+
+test "inactive streams do not enable mouse reporting" {
+    let term: vt.Terminal = vt.Terminal.new(6, 20)
+    let relay: MouseRelay = MouseRelay.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    term.feed_str("\x1b[?1002;1006h")
+    relay.sync(term.modes(), false, mut out)
+    relay.close(mut out)
+    assert out.is_empty()
+}

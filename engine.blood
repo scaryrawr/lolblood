@@ -50,6 +50,11 @@ pub struct Engine {
     pub opts: Options,
     pub term: vt.Terminal,
     pub resize_relay: ResizeRelay,
+    pub mouse_relay: MouseRelay,
+    pub command_modes: CommandModes,
+    pub command: bool,
+    pub replies: std.bytes.Bytes,
+    priv events: Vec<vt.Event>,
     pub liquid: Liquid,
     pub rend: Renderer,
     pub cur: Vec<CellSample>,
@@ -96,6 +101,11 @@ pub fn Engine.new(rows: u64, cols: u64, opts: Options) -> Engine {
         opts: opts,
         term: term,
         resize_relay: ResizeRelay.new(),
+        mouse_relay: MouseRelay.new(),
+        command_modes: CommandModes.new(),
+        command: false,
+        replies: std.bytes.Bytes.new(),
+        events: [],
         liquid: liquid,
         rend: Renderer.new(rows, cols, opts.flat, opts.threshold),
         cur: blank_samples(rows, cols),
@@ -118,6 +128,17 @@ pub fn Engine.new(rows: u64, cols: u64, opts: Options) -> Engine {
         frames: 0,
         out: std.bytes.Bytes.with_capacity(65536),
     }
+}
+
+/// A PTY already performs its own newline translation, and interactive output
+/// must never be paced or replayed as a transcript after the child exits.
+pub fn Engine.for_command(rows: u64, cols: u64, opts: Options) -> Engine {
+    let e: Engine = Engine.new(rows, cols, opts)
+    e.command = true
+    e.opts.pace = false
+    e.raw_ok = false
+    e.term.feed_str("\x1b[20l")
+    e
 }
 
 /// Queue bytes read from the pipe.
@@ -191,7 +212,7 @@ priv fn mode_reset_end(b: [u8], i: u64, n: u64) -> u64 {
 }
 
 priv fn Engine.keep_newline_mode(mut e: Engine) {
-    if !e.term.modes().newline_mode {
+    if !e.command && !e.term.modes().newline_mode {
         e.term.feed(std.bytes.of_str(NEWLINE_MODE).view_of())
     }
 }
@@ -296,6 +317,8 @@ priv fn Engine.open(mut e: Engine) {
 /// Hand the real terminal back: default pen, wrap and cursor restored, primary
 /// screen showing.
 priv fn Engine.close(mut e: Engine) {
+    e.command_modes.close(mut e.out)
+    e.mouse_relay.close(mut e.out)
     e.resize_relay.close(mut e.out)
     if e.opened {
         e.out.push_str("\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
@@ -368,13 +391,31 @@ pub fn Engine.tick(mut e: Engine) {
     if !e.opened && e.content {
         e.open()
     }
-    let interactive: bool = !e.eof && e.term.is_alt_screen()
-    e.resize_relay.sync(mut e.term, interactive, mut e.out)
+    let interactive: bool = !e.eof && (e.term.is_alt_screen() || (e.command && e.opened))
+    e.mouse_relay.sync(e.term.modes(), interactive, mut e.out)
+    if e.command {
+        e.command_modes.sync(e.term.modes(), e.term.kitty_flags(), interactive, mut e.out)
+        e.term.drain_events(mut e.events)
+        for event in e.events {
+            if event is .Reply(reply) {
+                e.replies.push_bytes(reply.view_of())
+            }
+        }
+        e.events.clear()
+    } else {
+        e.resize_relay.sync(mut e.term, interactive, mut e.out)
+    }
     if e.opened {
         e.liquid.ambient()
         e.liquid.step()
         e.liquid.shade(e.alpha, mut e.pixels)
         e.rend.render(e.cur, e.pixels, e.graphemes, mut e.out)
+        if e.command && !e.eof {
+            let cursor: vt.Cursor = e.term.cursor()
+            e.out.push_str("\x1b[${cursor.row + 1};${cursor.col + 1}H")
+            e.out.push_str(if cursor.visible { "\x1b[?25h" } else { "\x1b[?25l" })
+            e.rend.pos_known = false
+        }
         e.frames += 1
     }
     e.wind_down()

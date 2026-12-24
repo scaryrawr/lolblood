@@ -1,7 +1,7 @@
 """PTY regressions: blood build && python3 -m unittest discover -s tests -v.
 
-No terminal emulator or Python packages required. Neovim/Vim tests are skipped
-when the editor is not installed; the non-blocking regression always runs.
+No terminal emulator or Python packages required. Covers pipe and PTY command
+mode; Neovim/Vim tests are skipped when the editor is not installed.
 """
 
 import errno
@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "lolblood"
 FRAME_END = b"\x1b[?2026l"
 RESIZE_CONTROL = re.compile(rb"\x1b\[\?2048(?:\$p|h|l)")
+MOUSE_CONTROL = re.compile(rb"\x1b\[\?(9|1000|1002|1003|1005|1006|1015|1016)(h|l)")
 
 
 class Pipeline:
@@ -50,6 +51,8 @@ class Pipeline:
         self.status = None
         self.terminal_replies = terminal_replies
         self.resize_enabled = False
+        self.mouse_modes = set()
+        self.mouse_at = 0
         self.protocol_at = 0
         os.write(ready_write, b"x")
         os.close(ready_write)
@@ -58,6 +61,14 @@ class Pipeline:
         if select.select([self.fd], [], [], 0.02)[0]:
             try:
                 self.output.extend(os.read(self.fd, 65536))
+                for match in MOUSE_CONTROL.finditer(self.output, self.mouse_at):
+                    mode = int(match[1])
+                    if match[2] == b"h":
+                        self.mouse_modes.add(mode)
+                    else:
+                        self.mouse_modes.discard(mode)
+                    self.mouse_at = match.end()
+                self.mouse_at = max(self.mouse_at, len(self.output) - 16)
                 if self.terminal_replies:
                     self.respond_to_resize_controls()
             except OSError as error:
@@ -111,26 +122,38 @@ class Pipeline:
     def type(self, data):
         os.write(self.fd, data)
 
-    def finish(self):
+    def mouse(self, button, row, col, release=False):
+        # Generate reports only after the real terminal received the app's
+        # tracking and SGR requests, rather than hiding a missing relay.
+        if not self.mouse_modes.intersection({1000, 1002, 1003}) or 1006 not in self.mouse_modes:
+            raise AssertionError(f"SGR mouse reporting is not enabled: {self.mouse_modes}")
+        final = "m" if release else "M"
+        self.type(f"\x1b[<{button};{col};{row}{final}".encode())
+
+    def finish(self, expected_status=0):
         self.until(lambda: self.status is not None, "pipeline did not exit")
-        if os.waitstatus_to_exitcode(self.status) != 0:
+        if os.waitstatus_to_exitcode(self.status) != expected_status:
             raise AssertionError(f"pipeline exited with status {self.status}")
         if termios.tcgetattr(self.fd) != self.original:
             raise AssertionError("terminal modes were not restored")
         if b"\x1b[?1049l" not in self.output:
             raise AssertionError("alternate screen was not restored")
+        if self.mouse_modes:
+            raise AssertionError(f"mouse modes leaked into the shell: {self.mouse_modes}")
 
     def close(self):
+        # Closing the master releases writers blocked on a full PTY before
+        # waiting for a failed test's pipeline to die (notably on macOS).
+        os.close(self.fd)
         if self.status is None:
             try:
                 os.killpg(self.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             os.waitpid(self.pid, 0)
-        os.close(self.fd)
 
 
-class InteractiveTests(unittest.TestCase):
+class PtyTests(unittest.TestCase):
     def setUp(self):
         if not BINARY.exists():
             self.fail("run blood build first")
@@ -150,6 +173,7 @@ class InteractiveTests(unittest.TestCase):
         # A file updated on TextChangedI proves keys arrived *before* Enter.
         command = [editor, *arguments, "-c",
                    "autocmd TextChangedI * call writefile(getline(1, '$'), 'live.txt')",
+                   "-c", "autocmd InsertLeave * call writefile(['normal'], 'normal.txt')",
                    "saved.txt"]
         pipe = self.pipeline(shlex.join(command))
         pipe.until(lambda: pipe.raw() and pipe.output.count(FRAME_END) >= 2,
@@ -159,16 +183,57 @@ class InteractiveTests(unittest.TestCase):
         pipe.until(lambda: live.exists() and live.read_bytes() == b"Blood is moving\n",
                    "typing was not delivered immediately")
         pipe.type(b"\x1b")
-        # Wait for the standalone Escape before typing the Ex command.
-        frames = pipe.output.count(FRAME_END)
-        pipe.until(lambda: pipe.output.count(FRAME_END) >= frames + 4,
-                   "display stopped updating")
+        # Wait for the actual mode transition, not liquid-only frames (a calm
+        # pool may legitimately render no diff for several ticks).
+        pipe.until(lambda: (self.cwd / "normal.txt").exists(), "Escape did not leave insert mode")
         pipe.type(b":wq\r")
         pipe.finish()
         self.assertEqual((self.cwd / "saved.txt").read_bytes(), b"Blood is moving\n")
 
+    def mouse_editor(self):
+        editor = shutil.which("nvim")
+        if editor is None:
+            self.skipTest("nvim is not installed")
+        (self.cwd / "mouse.txt").write_text("".join(f"line {i:03d} abcdefghijklmnop\n" for i in range(1, 201)))
+        command = [editor, "--clean", "-c", "set mouse=a mousetime=0", "-c",
+                   "call timer_start(25, {_ -> writefile([string(line('.')), string(col('.')), string(line('w0'))], 'mouse-state.txt')}, {'repeat': -1})",
+                   "mouse.txt"]
+        pipe = self.pipeline(shlex.join(command), terminal_replies=True)
+        state_file = self.cwd / "mouse-state.txt"
+
+        def state():
+            return state_file.read_text().splitlines() if state_file.exists() else []
+
+        pipe.until(lambda: pipe.raw() and {1002, 1006} <= pipe.mouse_modes and len(state()) == 3,
+                   "Neovim did not enable mouse reporting on the real terminal")
+        pipe.mouse(0, 5, 8)
+        pipe.mouse(0, 5, 8, release=True)
+        pipe.until(lambda: state()[:2] == ["5", "8"], "click did not position the Neovim cursor")
+        pipe.mouse(0, 5, 8)
+        frames = pipe.output.count(FRAME_END)
+        pipe.until(lambda: pipe.output.count(FRAME_END) >= frames + 2, "display stopped during mouse press")
+        pipe.mouse(32, 7, 12)
+        pipe.until(lambda: state()[:2] == ["7", "12"], "drag did not move the Neovim cursor")
+        pipe.mouse(0, 7, 12, release=True)
+        # Check the selected text, not just the cursor's final position.
+        pipe.type(b"y:call writefile(getreg('\"', 1, 1), 'selection.txt')\r")
+        selection = self.cwd / "selection.txt"
+        pipe.until(lambda: selection.exists() and selection.stat().st_size > 0,
+                   "Neovim did not save the mouse selection")
+        self.assertEqual(selection.read_text(),
+                         "5 abcdefghijklmnop\nline 006 abcdefghijklmnop\nline 007 abc\n")
+        pipe.mouse(65, 7, 12)
+        pipe.until(lambda: len(state()) == 3 and int(state()[2]) > 1, "mouse wheel did not scroll Neovim")
+        pipe.type(b":q!\r")
+        pipe.finish()
+
+
+class InteractiveTests(PtyTests):
     def test_neovim(self):
         self.editor("nvim", ["--clean"])
+
+    def test_neovim_mouse_click_drag_and_scroll(self):
+        self.mouse_editor()
 
     def test_neovim_dimensions_and_live_resizes(self):
         editor = shutil.which("nvim")
@@ -227,7 +292,7 @@ os.read(0, 100)
     def test_signal_restores_keyboard_and_screen(self):
         source = """
 import os
-os.write(1, b'\x1b[?1049h\x1b[?2048hREADY')
+os.write(1, b'\x1b[?1049h\x1b[?2048h\x1b[?1002h\x1b[?1006hREADY')
 while b'done' not in os.read(0, 100):
     pass
 """
@@ -242,6 +307,7 @@ while b'done' not in os.read(0, 100):
                    "signal did not restore keyboard and screen")
         self.assertEqual(termios.tcgetattr(pipe.fd), pipe.original)
         self.assertFalse(pipe.resize_enabled, "resize reports stayed enabled after signal")
+        self.assertFalse(pipe.mouse_modes, "mouse reports stayed enabled after signal")
         pipe.type(b"done\r")
         pipe.until(lambda: pipe.status is not None, "pipeline did not exit after signal")
         self.assertEqual(os.waitstatus_to_exitcode(pipe.status), 128 + signal.SIGTERM)
@@ -274,6 +340,173 @@ finally:
                    "shared O_NONBLOCK truncated a frame")
         pipe.type(b"q")
         pipe.finish()
+
+
+class CommandTests(PtyTests):
+    def pipeline(self, producer, **options):
+        pipe = Pipeline(f"exec {shlex.quote(str(BINARY))} --drips 0 -- {producer}", self.cwd, **options)
+        self.addCleanup(pipe.close)
+        return pipe
+
+    def python(self, source, **options):
+        return self.pipeline(shlex.join([sys.executable, "-c", source]), **options)
+
+    def test_neovim_keyboard(self):
+        self.editor("nvim", ["--clean"])
+
+    def test_neovim_mouse_click_drag_and_scroll(self):
+        self.mouse_editor()
+
+    def test_vim_keyboard(self):
+        self.editor("vim", ["-u", "NONE", "-i", "NONE", "-n"])
+
+    def test_real_tty_dimensions_and_live_resizes(self):
+        source = """
+import os, signal, tty
+from pathlib import Path
+tty.setraw(0)
+assert all(os.isatty(fd) for fd in (0, 1, 2))
+def size(*_):
+    s = os.get_terminal_size(0)
+    Path('size.txt').write_text(f'{s.lines} {s.columns}')
+signal.signal(signal.SIGWINCH, size)
+size()
+os.write(1, b'\x1b[?1049hREADY')
+while os.read(0, 1) != b'q':
+    pass
+"""
+        pipe = self.python(source, size=(40, 120))
+        dimensions = self.cwd / "size.txt"
+
+        def reports(rows, cols):
+            return dimensions.exists() and dimensions.read_text() == f"{rows} {cols}"
+
+        pipe.until(lambda: reports(40, 120), "child did not start at the actual terminal size")
+        for rows, cols in [(25, 90), (50, 140), (24, 80)]:
+            pipe.resize(rows, cols)
+            pipe.until(lambda: reports(rows, cols), "PTY resize or SIGWINCH did not reach child")
+        pipe.type(b"q")
+        pipe.finish()
+
+    def test_mouse_paste_and_other_input_arrive_byte_for_byte(self):
+        source = """
+import os, tty
+from pathlib import Path
+tty.setraw(0)
+os.write(1, b'\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?2004hREADY')
+data = b''
+while not data.endswith(b'END'):
+    data += os.read(0, 4096)
+Path('received').write_bytes(data)
+"""
+        pipe = self.python(source)
+        pipe.until(lambda: {1002, 1006} <= pipe.mouse_modes, "mouse protocols were not mirrored")
+        frames = pipe.output.count(FRAME_END)
+        payload = (b"keys\x00\x03\x1b[A" + "héllo".encode() +
+                   b"\x1b[<0;10;5M\x1b[<32;20;7M\x1b[<0;20;7m" +
+                   b"\x1b[200~pasted\x1b[<0;2;2M\x1b[201~\x1b[999zEND")
+        for byte in payload:
+            pipe.type(bytes([byte]))
+        pipe.finish()
+        self.assertEqual((self.cwd / "received").read_bytes(), payload)
+        self.assertGreater(pipe.output.count(FRAME_END), frames,
+                           "mouse input did not animate the otherwise unchanged screen")
+
+    def test_large_paste_and_busy_output_do_not_deadlock(self):
+        size = 1024 * 1024
+        source = f"""
+import os, tty
+from pathlib import Path
+tty.setraw(0)
+os.write(1, b'\x1b[?1049hREADY')
+Path('ready').touch()
+block = b'x' * 4096
+for _ in range(256):
+    os.write(1, block)
+data = b''
+while len(data) < {size}:
+    data += os.read(0, 65536)
+Path('received').write_bytes(data)
+"""
+        pipe = self.python(source)
+        pipe.until(lambda: (self.cwd / "ready").exists(), "child did not start")
+        payload = b"p" * size
+        sent = 0
+        deadline = time.monotonic() + 30
+        os.set_blocking(pipe.fd, False)
+        while sent < len(payload) and time.monotonic() < deadline:
+            pipe.pump()
+            while sent < len(payload):
+                try:
+                    sent += os.write(pipe.fd, payload[sent:sent + 16384])
+                except BlockingIOError:
+                    break
+        self.assertEqual(sent, len(payload), "large paste stalled")
+        pipe.finish()
+        self.assertEqual((self.cwd / "received").read_bytes(), payload)
+
+    def test_terminal_queries_are_answered_inside_the_pty(self):
+        source = """
+import os, tty
+from pathlib import Path
+tty.setraw(0)
+os.write(1, b'\x1b[?1049h\x1b[3;5H\x1b[6n\x1b[18t')
+data = b''
+while b'\x1b[3;5R' not in data or b'\x1b[8;37;109t' not in data:
+    data += os.read(0, 4096)
+Path('replies').write_bytes(data)
+"""
+        pipe = self.python(source, size=(37, 109))
+        pipe.finish()
+        replies = (self.cwd / "replies").read_bytes()
+        self.assertIn(b"\x1b[3;5R", replies)
+        self.assertNotIn(b"\x1b[3;5R", pipe.output)
+
+    def test_ctrl_c_reaches_the_child_not_the_wrapper(self):
+        source = """
+import os, signal
+def interrupt(*_):
+    raise SystemExit(42)
+signal.signal(signal.SIGINT, interrupt)
+os.write(1, b'\x1b[?1049hREADY')
+while True:
+    os.read(0, 100)
+"""
+        pipe = self.python(source)
+        pipe.until(lambda: pipe.raw() and FRAME_END in pipe.output, "child did not become ready")
+        pipe.type(b"\x03")
+        pipe.finish(expected_status=42)
+
+    def test_child_exit_codes_and_literal_arguments(self):
+        source = "import sys; from pathlib import Path; Path('args').write_text(repr(sys.argv[1:])); print('done'); sys.exit(23)"
+        pipe = self.pipeline(shlex.join([sys.executable, "-c", source, "two words", "--help", "", "$(not-a-shell)"]))
+        pipe.finish(expected_status=23)
+        self.assertEqual((self.cwd / "args").read_text(), repr(["two words", "--help", "", "$(not-a-shell)"]))
+
+    def test_missing_command_does_not_change_terminal(self):
+        pipe = self.pipeline("lolblood-no-such-command-0987123")
+        pipe.until(lambda: pipe.status is not None, "missing command did not fail")
+        self.assertEqual(os.waitstatus_to_exitcode(pipe.status), 127)
+        self.assertEqual(termios.tcgetattr(pipe.fd), pipe.original)
+        self.assertNotIn(b"\x1b[?1049h", pipe.output)
+
+    def test_signal_restores_terminal_and_terminates_child(self):
+        source = """
+import os, tty
+from pathlib import Path
+tty.setraw(0)
+Path('child.pid').write_text(str(os.getpid()))
+os.write(1, b'\x1b[?1049h\x1b[?1002h\x1b[?1006hREADY')
+while True:
+    os.read(0, 100)
+"""
+        pipe = self.python(source)
+        pipe.until(lambda: {1002, 1006} <= pipe.mouse_modes, "child did not become interactive")
+        child_pid = int((self.cwd / "child.pid").read_text())
+        os.kill(pipe.pid, signal.SIGTERM)
+        pipe.finish(expected_status=128 + signal.SIGTERM)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
 
 
 if __name__ == "__main__":

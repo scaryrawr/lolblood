@@ -1,0 +1,190 @@
+namespace lolblood
+
+pub fn child_exit_code(status: pty.ExitStatus) -> u8 {
+    match status {
+        .Exited(code) => (code & 255).to_u8(),
+        .Signaled(sig) => std.num.min(128 + sig, 255).to_u8(),
+        .Unknown => 1,
+    }
+}
+
+priv fn command_size(size: Size) -> pty.WinSize {
+    pty.WinSize.new(size.rows.to_u16(), size.cols.to_u16())
+}
+
+priv fn restore_command_tty() needs { std.os.Libc, std.sys.Stdio } {
+    if std.os.term_exit_finish_for(1, 1) != 0 {
+        std.sys.Stdio.eprintln("lolblood: could not restore terminal input")
+    }
+}
+
+priv fn close_command_poller(mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Stdio } {
+    std.sys.Poll.close(mut poller) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("lolblood: could not close the command poller"),
+    }
+}
+
+priv fn signal_command(mut child: pty.Pty, signal: pty.Signal) needs { pty.PtySys, std.sys.Stdio } {
+    child.signal(signal) catch {
+        std.sys.IoError { .. } => {
+            // Exiting between readiness and signaling is normal. Other
+            // failures are worth reporting; final close still reaps it.
+            if child.try_wait().is_none() {
+                std.sys.Stdio.eprintln("lolblood: could not signal the child")
+            }
+        },
+    }
+}
+
+/// Poll refuses an empty interest set. Temporarily remove descriptors under
+/// backpressure instead of spinning on their still-readable bytes.
+priv fn command_interest(mut poller: std.sys.Poller, fd: i32, token: u64, interest: std.sys.Interest, mut registered: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if interest.is_empty() {
+        if registered {
+            std.sys.Poll.deregister(mut poller, fd)?
+            registered = false
+        }
+    } else if registered {
+        std.sys.Poll.modify(mut poller, fd, std.sys.Token { raw: token }, interest)?
+    } else {
+        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: token }, interest)?
+        registered = true
+    }
+}
+
+/// Own a PTY rather than racing the child for input on the controlling tty.
+pub fn run_command(command: [str], opts: Options) -> u8 needs { pty.PtySys, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Poll, std.sys.Signals, std.sys.Clock } {
+    let size: Size = detect_size()
+    let child: pty.Pty = pty.Pty.spawn(command[0], command[1..command.len()], pty.SpawnOptions.new(command_size(size))) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("lolblood: could not launch ${command[0]}: ${kind}")
+            return if kind is .NotFound { 127 } else { 126 }
+        },
+    }
+    let eng: Engine = Engine.for_command(size.rows, size.cols, opts)
+    // Every failure path restores the screen and reaps the child. Keep the
+    // handle outside the fallible loop so it cannot be lost during unwinding.
+    let result: Result<Option<u8>, std.sys.IoError> = try {
+        let err: i32 = std.os.term_exit_enter_raw(0, 1)
+        if err != 0 {
+            fail std.sys.io_of(err, "raw terminal input")
+        }
+        defer restore_command_tty()
+        command_loop(mut child, mut eng)?
+    }
+    eng.abort()
+    flush(mut eng)
+    let status: pty.ExitStatus = pty.Pty.close(move child)
+    match result {
+        .Ok(override) => override ?? child_exit_code(status),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("lolblood: command session failed: ${err.kind}")
+            1
+        },
+    }
+}
+
+priv fn command_loop(mut child: pty.Pty, mut eng: Engine) -> Option<u8> needs { pty.PtySys, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Poll, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(fd) = child.wait_handle().as_raw_fd() else {
+        fail std.sys.io(.Invalid, "command mode needs a POSIX PTY")
+    }
+    std.os.fcntl_nonblocking(fd, true) catch { std.os.Errno { code } => fail std.sys.io_of(code, "PTY") }
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    defer close_command_poller(mut poller)
+    let read: std.sys.Interest = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, read)?
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 2 }, read)?
+    let watched: Vec<std.sys.Signal> = [.Int, .Term, .Hup, .Quit]
+    let watcher: std.sys.SignalWatcher = std.sys.Signals.open(watched)?
+    defer close_watcher(move watcher)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let to_child: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let input: [u8; 16384] = [0; 16384]
+    let wake: MouseWake = MouseWake.new()
+    let frame_ns: u64 = 1000000000 / eng.opts.fps
+    let next: u64 = std.sys.Clock.now()
+    let input_open: bool = true
+    let child_registered: bool = true
+    let input_registered: bool = true
+    while !eng.finished() || child.try_wait().is_none() {
+        if std.sys.Signals.try_recv(watcher)? is .Some(sig) {
+            let forwarded: pty.Signal = match sig { .Int => .Interrupt, .Quit => .Quit, .Hup => .Hangup, _ => .Terminate }
+            signal_command(mut child, forwarded)
+            eng.abort()
+            flush(mut eng)
+            return .Some((128 + sig.number()).to_u8())
+        }
+        let now: u64 = std.sys.Clock.now()
+        let wait: u64 = if next > now { next - now } else { 0 }
+        if !eng.eof {
+            // Both directions use bounded queues and nonblocking partial
+            // writes. A pasted megabyte cannot deadlock a chatty child.
+            let interest: std.sys.Interest = if eng.wants_input() && eng.replies.len() < PENDING_CAP { read } else { std.sys.Interest.empty() }
+            if !to_child.is_empty() { interest = interest.with(.Writable) }
+            command_interest(mut poller, fd, 1, interest, mut child_registered)?
+            if input_open {
+                let keys: std.sys.Interest = if to_child.len() < PENDING_CAP { read } else { std.sys.Interest.empty() }
+                command_interest(mut poller, 0, 2, keys, mut input_registered)?
+            }
+            std.sys.Poll.wait(mut poller, mut events, .Some(wait))?
+            for event in events {
+                if event.token.raw == 1 {
+                    if event.readable && eng.wants_input() && eng.replies.len() < PENDING_CAP {
+                        output.clear()
+                        let n: u64 = child.read_some(mut output) catch {
+                            std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                            _ => ?,
+                        }
+                        if n > 0 { eng.push(output.view_of()) }
+                        if child.is_eof() { eng.end_input() }
+                    }
+                    if event.writable && !to_child.is_empty() {
+                        let n: u64 = child.write_some(to_child.view_of()) catch {
+                            std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                            std.sys.IoError { kind: .BrokenPipe, .. } => { eng.end_input(); 0 },
+                            _ => ?,
+                        }
+                        to_child.consume(n)
+                    }
+                } else if event.token.raw == 2 && input_open && to_child.len() < PENDING_CAP {
+                    let n: i64 = std.os.Libc.read(0, mut input) catch {
+                        std.os.Errno { code } => if code == std.os.EINTR || code == std.os.EAGAIN { -1 } else { 0 },
+                    }
+                    if n > 0 {
+                        let bytes: [u8] = input[0..n.to_u64()]
+                        to_child.push_bytes(bytes)
+                        let ws: std.sys.Winsize = std.os.term_winsize(1) catch { std.os.Errno { .. } => std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 } }
+                        let cw: u32 = if ws.cols > 0 { ws.x_pixels.to_u32() / ws.cols.to_u32() } else { 0 }
+                        let ch: u32 = if ws.rows > 0 { ws.y_pixels.to_u32() / ws.rows.to_u32() } else { 0 }
+                        wake.feed(bytes, eng.term.modes(), cw, ch, now, mut eng.liquid)
+                    } else if n == 0 {
+                        input_open = false
+                        std.sys.Poll.deregister(mut poller, 0)?
+                        input_registered = false
+                        signal_command(mut child, .Hangup)
+                    }
+                }
+            }
+        } else if wait > 0 {
+            std.sys.Clock.sleep(std.time.nanos(wait))
+        }
+        let t: u64 = std.sys.Clock.now()
+        if t >= next {
+            let size: Size = detect_size()
+            if size.rows != eng.rows || size.cols != eng.cols {
+                if !eng.eof { child.resize(command_size(size))? }
+                eng.resize(size.rows, size.cols)
+                wake.reset_drag()
+            }
+            eng.tick()
+            if !eng.eof && to_child.len() < PENDING_CAP {
+                to_child.push_bytes(eng.replies.view_of())
+                eng.replies.clear()
+            }
+            if !flush(mut eng) { return .Some(1) }
+            next = t + frame_ns
+        }
+    }
+    .None
+}

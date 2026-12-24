@@ -6,5 +6,9 @@ Package {
         symbols: ["lolblood_tty_needs_raw"]
         common: Link { c_sources: ["tty.c"] }
     }
-    deps: [Dep { name: "vt", source: .Blood, caps: [.Env] }]
+    deps: [
+        Dep { name: "vt", source: .Blood, caps: [.Env] },
+        Dep { name: "pty", source: .Blood, caps: [.Env, .Process], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env, .Stdio, .Tty], allow_ffi: true },
+    ]
 }

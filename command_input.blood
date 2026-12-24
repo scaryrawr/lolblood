@@ -1,0 +1,134 @@
+namespace lolblood
+
+/// Mirror the input protocols requested by the PTY child. We observe input,
+/// never re-encode it, so the real terminal must emit what the child expects.
+pub struct CommandModes {
+    priv modes: vt.Modes,
+    priv kitty: u8,
+}
+
+pub fn CommandModes.new() -> CommandModes {
+    CommandModes { modes: vt.Modes.default(), kitty: 0 }
+}
+
+priv fn relay_switch(mut out: std.bytes.Bytes, mode: u64, before: bool, after: bool) {
+    if before != after {
+        out.push_str("\x1b[?${mode}")
+        out.push_byte(if after { 'h' } else { 'l' })
+    }
+}
+
+pub fn CommandModes.sync(mut r: CommandModes, modes: vt.Modes, flags: vt.KittyFlags, active: bool, mut out: std.bytes.Bytes) {
+    let next: vt.Modes = if active { modes } else { vt.Modes.default() }
+    relay_switch(mut out, 1, r.modes.app_cursor, next.app_cursor)
+    relay_switch(mut out, 1004, r.modes.focus_events, next.focus_events)
+    relay_switch(mut out, 2004, r.modes.bracketed_paste, next.bracketed_paste)
+    if r.modes.app_keypad != next.app_keypad {
+        out.push_str(if next.app_keypad { "\x1b=" } else { "\x1b>" })
+    }
+    if r.modes.modify_other_keys != next.modify_other_keys {
+        let level: u64 = match next.modify_other_keys { .Off => 0, .Other => 1, .All => 2 }
+        out.push_str("\x1b[>4;${level}m")
+    }
+    let kitty: u8 = if active { flags.bits() } else { 0 }
+    if kitty != r.kitty {
+        if r.kitty == 0 {
+            out.push_str("\x1b[>${kitty}u")
+        } else if kitty == 0 {
+            out.push_str("\x1b[<u")
+        } else {
+            out.push_str("\x1b[=${kitty}u")
+        }
+    }
+    r.kitty = kitty
+    r.modes = next
+}
+
+pub fn CommandModes.close(mut r: CommandModes, mut out: std.bytes.Bytes) {
+    r.sync(vt.Modes.default(), vt.KittyFlags.empty(), false, mut out)
+}
+
+@derive(Copy)
+priv struct Pointer {
+    priv x: f64,
+    priv y: f64,
+    priv button: u8,
+}
+
+/// A separate, bounded observer of bytes already queued for the child. The
+/// shared terminal decoder handles split reports and shields pasted payloads.
+pub struct MouseWake {
+    priv decoder: terminal.Decoder,
+    priv bytes: std.bytes.Bytes,
+    priv last: Option<Pointer>,
+}
+
+pub fn MouseWake.new() -> MouseWake {
+    MouseWake { decoder: terminal.decoder(), bytes: std.bytes.Bytes.new(), last: .None }
+}
+
+pub fn MouseWake.reset_drag(mut w: MouseWake) {
+    w.last = .None
+}
+
+pub fn MouseWake.feed(mut w: MouseWake, data: [u8], modes: vt.Modes, cell_w: u32, cell_h: u32, now: u64, mut liquid: Liquid) {
+    w.decoder.form.pixels = modes.mouse_encoding is .SgrPixel
+    w.decoder.form.w = cell_w
+    w.decoder.form.h = cell_h
+    w.bytes.push_bytes(data)
+    terminal.decoder_expire(mut w.decoder, now)
+    loop {
+        // This is an observer, not a key handler: skip runs of ordinary text
+        // in one scan. Do not skip inside paste/control strings or a split
+        // escape sequence, where the decoder owns the framing.
+        if w.decoder.mode is .Key && w.decoder.saved_len == 0 && w.decoder.text_i >= w.decoder.text_n {
+            w.decoder.at = std.bytes.find_byte(w.bytes.view_of(), w.decoder.at, w.bytes.len(), 27)
+        }
+        let event: terminal.Event = terminal.next_event_at(w.bytes.view_of(), mut w.decoder, false, now)
+        if event is .None { break }
+        if event is .Mouse { kind, button, col, row, sub_x, sub_y, .. } {
+            let valid: bool = !(modes.mouse_tracking is .None) && col.to_u64() < liquid.w && row.to_u64() < liquid.h / 2
+            if !valid || kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_LEAVE {
+                w.last = .None
+            } else if kind == terminal.MOUSE_PRESS || kind == terminal.MOUSE_DRAG {
+                let point: Pointer = Pointer {
+                    x: col.to_f64() + sub_x.to_f64() / 256.0,
+                    y: 2.0 * (row.to_f64() + sub_y.to_f64() / 256.0),
+                    button: button,
+                }
+                if kind == terminal.MOUSE_DRAG {
+                    if w.last is .Some(prev) && prev.button == button {
+                        liquid.pointer_wake(prev.x, prev.y, point.x, point.y)
+                    } else {
+                        liquid.splash(point.x, point.y, 0.035 * liquid.splashiness, 1.3)
+                    }
+                } else {
+                    liquid.splash(point.x, point.y, 0.12 * liquid.splashiness, 1.4)
+                }
+                w.last = .Some(point)
+            } else if kind == terminal.MOUSE_MOVE {
+                w.last = .None
+            }
+        }
+    }
+    terminal.decoder_compact(mut w.decoder, mut w.bytes)
+    // The decoder normally drains long strings itself. This is a final bound
+    // on observer storage only; no bytes in the forwarding queue are dropped.
+    if w.bytes.len() > 1048576 {
+        w.decoder = terminal.decoder()
+        w.bytes.clear()
+        w.last = .None
+    }
+}
+
+/// Interpolate between drag reports so even sparse reports leave a wake. Cap
+/// work for a single report; at the maximum grid size the soft bumps overlap.
+pub fn Liquid.pointer_wake(mut l: Liquid, x0: f64, y0: f64, x1: f64, y1: f64) {
+    let distance: f64 = std.num.max(std.f64.abs(x1 - x0), std.f64.abs(y1 - y0))
+    if distance == 0.0 { return }
+    let steps: u64 = std.num.min(std.f64.ceil(distance).to_u64(), 512)
+    for i in 1..=steps {
+        let t: f64 = i.to_f64() / steps.to_f64()
+        l.splash(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, 0.025 * l.splashiness, 1.3)
+    }
+}

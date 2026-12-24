@@ -1,0 +1,35 @@
+namespace lolblood
+
+/// Input still goes directly to the producer's tty stdin. Mirror its parsed
+/// mouse modes on the real terminal so reports use the encoding it expects.
+pub struct MouseRelay {
+    priv modes: vt.Modes,
+}
+
+pub fn MouseRelay.new() -> MouseRelay {
+    MouseRelay { modes: vt.Modes.default() }
+}
+
+priv fn mouse_mode_enabled(modes: vt.Modes, mode: u64) -> bool {
+    modes.has_mouse_tracking_bit(mode) || modes.has_mouse_encoding_bit(mode)
+}
+
+pub fn MouseRelay.sync(mut r: MouseRelay, modes: vt.Modes, active: bool, mut out: std.bytes.Bytes) {
+    let next: vt.Modes = if active { modes } else { vt.Modes.default() }
+    // Keep independent bits, not only the resolved tracking/encoding enums:
+    // disabling a higher-priority mode can expose another still-enabled one.
+    let controls: [u64; 8] = [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016]
+    for mode in controls {
+        let enabled: bool = mouse_mode_enabled(next, mode)
+        if enabled != mouse_mode_enabled(r.modes, mode) {
+            out.push_str("\x1b[?")
+            out.push_u64(mode)
+            out.push_byte(if enabled { 'h' } else { 'l' })
+        }
+    }
+    r.modes = next
+}
+
+pub fn MouseRelay.close(mut r: MouseRelay, mut out: std.bytes.Bytes) {
+    r.sync(vt.Modes.default(), false, mut out)
+}

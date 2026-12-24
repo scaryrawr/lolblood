@@ -6,12 +6,15 @@ pub const USAGE: str = """
 lolblood - put the terminal in a pool of blood that the output stirs
 
 usage: COMMAND | lolblood [options]
+       lolblood [options] -- COMMAND [args...]
 
 Whatever a program draws (sl, cmatrix, cat of a large file, ...) is shown on
 the alternate screen over a red liquid that ripples where the output moves.
 When the stream ends the pool drains and the terminal is handed back; plain
 text is then written out as the program wrote it. When stdout is not a
 terminal the stream is copied through untouched.
+Command mode launches a TUI in its own terminal, forwards input unchanged,
+and adds liquid splashes at mouse clicks and wakes along drags.
 
 options:
   --fps N      frames per second (5-120, default 30)
@@ -71,6 +74,7 @@ pub struct Cli {
     pub help: bool,
     pub version: bool,
     pub error: str,
+    pub command: Vec<str>,
 }
 
 priv fn number_arg(args: [str], at: u64) -> u64 {
@@ -88,11 +92,21 @@ priv fn float_arg(args: [str], at: u64) -> f64 {
 }
 
 pub fn parse_args(args: [str]) -> Cli {
-    let cli: Cli = Cli { opts: Options.default(), help: false, version: false, error: "" }
+    let cli: Cli = Cli { opts: Options.default(), help: false, version: false, error: "", command: [] }
     let i: u64 = 0
     while i < args.len() {
         let a: str = args[i]
-        if a == "-h" || a == "--help" {
+        if a == "--" {
+            i += 1
+            while i < args.len() {
+                cli.command.push(args[i].clone())
+                i += 1
+            }
+            if cli.command.is_empty() || cli.command[0].is_empty() {
+                cli.error = "-- needs a command to launch"
+            }
+            break
+        } else if a == "-h" || a == "--help" {
             cli.help = true
         } else if a == "-V" || a == "--version" {
             cli.version = true
@@ -303,6 +317,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Pol
     if cli.error != "" {
         std.sys.Stdio.eprintln("lolblood: ${cli.error} (see --help)")
         return 2
+    }
+    if !cli.command.is_empty() {
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+            std.sys.Stdio.eprintln("lolblood: command mode needs a terminal on stdin and stdout")
+            return 2
+        }
+        return provide { pty.PtySys } { run_command(cli.command, cli.opts) }
     }
     if std.sys.Stdio.is_tty(0) {
         std.sys.Stdio.eprintln("lolblood: reads its input from a pipe, e.g.  sl | lolblood  (see --help)")

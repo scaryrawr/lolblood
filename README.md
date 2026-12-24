@@ -8,6 +8,8 @@ sl -a | lolblood
 cmatrix | lolblood
 vim | lolblood
 nvim | lolblood
+lolblood -- nvim
+lolblood -- htop
 cat some-huge-file | lolblood
 ```
 
@@ -37,6 +39,7 @@ darker patch of pool. Colors, attributes, wide glyphs and emoji carry through.
 
 ```
 COMMAND | lolblood [options]
+lolblood [options] -- COMMAND [args...]
 
   --fps N      frames per second, 5-120 (default 30)
   --speed N    bulk text scrolls at about N lines per second (default 90) and
@@ -52,6 +55,23 @@ COMMAND | lolblood [options]
   -V, --version
 ```
 
+- **Launch a TUI directly** with `lolblood -- nvim`, `lolblood -- htop`, or
+  `lolblood -- your-command args...`. The app gets a real pseudo-terminal on
+  stdin, stdout, and stderr, with the current dimensions and live resizing.
+  Its working directory and environment are inherited; arguments after `--`
+  belong to the app and are passed literally, without a shell. Put lolblood's
+  options first, for example `lolblood --drips 0 -- nvim --clean file.txt`.
+  Command mode requires a terminal on stdin and stdout.
+- **Click and drag through the liquid** in command mode: a press makes a
+  local splash, and dragging leaves a continuous wake, even if the app does
+  not redraw any text. The original input bytes still reach the app unchanged,
+  including mouse reports, keyboard shortcuts, and bracketed paste. Mouse
+  effects follow the app's requested reporting modes; lolblood does not turn
+  an app's normal text selection into unsolicited mouse input. Effects use
+  SGR mouse reports (including pixel coordinates when available), supported
+  by Neovim and most modern mouse-aware TUIs, and honor `--splashiness`.
+  Other mouse encodings are still passed through, without pointer effects.
+  `Ctrl+C` goes to the child app, and lolblood returns the child's exit code.
 - **Full-screen programs** (`sl`, `cmatrix`, anything that uses the alternate
   screen) are shown live and never slowed down. When the program ends (the train
   leaves, you press `q` in cmatrix) the surface settles, the pool drains and
@@ -65,6 +85,11 @@ COMMAND | lolblood [options]
   For Neovim's dimensions and live resizing, lolblood relays in-band resize
   negotiation (`?2048`) to your terminal; the terminal's size reports go
   directly to Neovim's keyboard input.
+  Mouse tracking and report encodings are relayed too, so clicks, dragging,
+  and scrolling reach the program directly. Reporting is disabled when the
+  program leaves the alternate screen, exits, or lolblood is interrupted.
+  This pipe syntax remains available, but input goes directly to the producer,
+  so pointer-driven splashes require command mode.
 - **Plain text** (`cat`, `git log`, build output) is paced so it scrolls where
   you can watch it: a backlog is spread over about eight seconds, never slower
   than `--speed`, and a screenful or less appears at once. After the show the
@@ -79,8 +104,9 @@ COMMAND | lolblood [options]
   and visible drips arrive: `0` disables them, and higher values make them more
   frequent. Use `--splashiness 0 --drips 0` for a still pool; existing waves still
   settle naturally.
-- **Ctrl+C** (or Ctrl+\\) gives the terminal back immediately and drops the
-  rest of the stream.
+- **Ctrl+C** (or Ctrl+\\) in pipe mode gives the terminal back immediately and
+  drops the rest of the stream. In command mode these keys go to the app;
+  terminating lolblood externally restores the terminal and closes the child.
 - When stdout is not a terminal the stream is copied through untouched, so
   `cmd | lolblood > file` and `cmd | lolblood | less` behave like `cat`.
 - It needs a truecolor terminal: it draws with 24-bit color and the half-block
@@ -138,6 +164,7 @@ Make sure the resulting `bin` directory is on your `PATH`.
 ```sh
 blood build                        # -> ./lolblood
 sl -a | ./lolblood
+./lolblood -- nvim --clean
 cmatrix | blood run -- --fps 20    # or straight from source
 blood test
 python3 -m unittest discover -s tests -v  # PTY regressions; nvim/vim if installed
@@ -149,8 +176,9 @@ python3 -m unittest discover -s tests -v  # PTY regressions; nvim/vim if install
 - A busy full-screen program on a very large terminal makes lolblood write a
   lot: cmatrix on a 255x52 terminal is about 2 MB/s at the default 30 fps and
   roughly half that at `--fps 15`.
-- Input must come through a pipe; a terminal on stdin is refused.
-- Neovim and the host terminal must both support in-band resize reports for
+- Without `-- COMMAND`, input must come through a pipe; a terminal on stdin is
+  refused. Command mode currently supports POSIX terminals (macOS and Linux).
+- In pipe mode, Neovim and the host terminal must both support in-band resize reports for
   automatic dimensions through a pipe. Older combinations may fall back to
   80×24: stdout is a pipe, so Neovim cannot query its terminal size with ioctl.
 

@@ -1,0 +1,54 @@
+namespace lolblood
+
+priv fn mouse_modes() -> vt.Modes {
+    let modes: vt.Modes = vt.Modes.default()
+    modes.set_mouse_tracking_bit(1002, true)
+    modes.set_mouse_encoding_bit(1006, true)
+    modes
+}
+
+test "a split click splashes at its cell without requiring text changes" {
+    let l: Liquid = Liquid.with_tuning(20, 60, 1.0, 1.0, 0.0)
+    let w: MouseWake = MouseWake.new()
+    for byte in std.bytes.of_str("\x1b[<0;31;11M") {
+        w.feed([byte], mouse_modes(), 0, 0, 0, mut l)
+    }
+    assert l.vel[l.at(30, 20)] > 0.1
+    assert l.vel[l.at(0, 0)] == 0.0
+    assert l.energy() > 0.0
+}
+
+test "sparse drag reports leave an interpolated wake and release ends the stroke" {
+    let l: Liquid = Liquid.with_tuning(20, 60, 1.0, 1.0, 0.0)
+    let w: MouseWake = MouseWake.new()
+    w.feed(std.bytes.of_str("\x1b[<0;5;5M\x1b[<32;45;5M"), mouse_modes(), 0, 0, 0, mut l)
+    assert l.vel[l.at(25, 8)] > 0.02
+    assert l.vel[l.at(44, 8)] > 0.02
+    w.feed(std.bytes.of_str("\x1b[<0;45;5m\x1b[<0;45;15M"), mouse_modes(), 0, 0, 0, mut l)
+    assert l.vel[l.at(44, 19)] == 0.0
+}
+
+test "paste payloads hover wheel release and invalid coordinates do not create splashes" {
+    let l: Liquid = Liquid.with_tuning(20, 60, 1.0, 1.0, 0.0)
+    let w: MouseWake = MouseWake.new()
+    w.feed(std.bytes.of_str("\x1b[200~\x1b[<0;10;10M\x1b[201~"), mouse_modes(), 0, 0, 0, mut l)
+    w.feed(std.bytes.of_str("\x1b[<35;10;10M\x1b[<64;10;10M\x1b[<0;10;10m\x1b[<0;999;999M"), mouse_modes(), 0, 0, 0, mut l)
+    assert l.energy() == 0.0
+    w.feed(std.bytes.of_str("\x1b[<0;10;10M"), vt.Modes.default(), 0, 0, 0, mut l)
+    assert l.energy() == 0.0
+}
+
+test "pointer splashes honor splashiness zero and pixel mouse coordinates" {
+    let off: Liquid = Liquid.with_tuning(20, 60, 1.0, 0.0, 0.0)
+    let quiet: MouseWake = MouseWake.new()
+    quiet.feed(std.bytes.of_str("\x1b[<0;10;10M\x1b[<32;30;10M"), mouse_modes(), 0, 0, 0, mut off)
+    assert off.energy() == 0.0
+
+    let l: Liquid = Liquid.with_tuning(20, 60, 1.0, 1.0, 0.0)
+    let w: MouseWake = MouseWake.new()
+    let modes: vt.Modes = mouse_modes()
+    modes.set_mouse_encoding_bit(1016, true)
+    w.feed(std.bytes.of_str("\x1b[<0;306;211M"), modes, 10, 20, 0, mut l)
+    assert l.vel[l.at(30, 21)] > 0.1
+    assert l.vel[l.at(0, 0)] == 0.0
+}
