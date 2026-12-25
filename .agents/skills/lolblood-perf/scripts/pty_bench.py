@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import statistics
@@ -21,6 +22,58 @@ import time
 
 ALTERNATE_ENTER = b"\x1b[?1049h"
 ALTERNATE_EXIT = b"\x1b[?1049l"
+ALTERNATE_TRANSITION = re.compile(
+    re.escape(ALTERNATE_ENTER) + b"|" + re.escape(ALTERNATE_EXIT)
+)
+SHUTDOWN_GRACE_SECONDS = 1.0
+
+
+def _shutdown_child(pid: int, fd: int) -> None:
+    """Terminate and reap a child without leaving a blocked PTY writer."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+    deadline = time.monotonic() + SHUTDOWN_GRACE_SECONDS
+    pty_open = True
+    reaped = False
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if pty_open:
+                ready, _, _ = select.select([fd], [], [], min(0.05, remaining))
+                if ready:
+                    try:
+                        if not os.read(fd, 65536):
+                            pty_open = False
+                    except OSError as error:
+                        if error.errno == errno.EIO:
+                            pty_open = False
+                        else:
+                            raise
+            else:
+                select.select([], [], [], min(0.05, remaining))
+            try:
+                waited, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                reaped = True
+                return
+            if waited == pid:
+                reaped = True
+                return
+    finally:
+        if not reaped:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
 
 
 def positive_int(value: str) -> int:
@@ -61,9 +114,20 @@ def run_once(
     delay: float,
     timeout: float,
 ) -> dict[str, object]:
-    pid, fd = pty.fork()
+    ready_read, ready_write = os.pipe()
+    try:
+        pid, fd = pty.fork()
+    except BaseException:
+        os.close(ready_read)
+        os.close(ready_write)
+        raise
     if pid == 0:
         try:
+            os.close(ready_write)
+            ready = os.read(ready_read, 1)
+            os.close(ready_read)
+            if ready != b"x":
+                os._exit(127)
             os.chdir(root)
             env = os.environ.copy()
             env["TERM"] = "xterm-256color"
@@ -88,21 +152,21 @@ def run_once(
         except BaseException:
             os._exit(127)
 
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-    start = time.perf_counter()
-    deadline = start + timeout
+    os.close(ready_read)
     output_bytes = 0
     saw_enter = False
-    saw_exit = False
+    last_alternate_enter: bool | None = None
     tail = b""
     status: int | None = None
 
     def consume(chunk: bytes) -> None:
-        nonlocal output_bytes, saw_enter, saw_exit, tail
+        nonlocal output_bytes, saw_enter, last_alternate_enter, tail
         output_bytes += len(chunk)
         data = tail + chunk
-        saw_enter = saw_enter or ALTERNATE_ENTER in data
-        saw_exit = saw_exit or ALTERNATE_EXIT in data
+        for match in ALTERNATE_TRANSITION.finditer(data):
+            entered = match.group(0) == ALTERNATE_ENTER
+            saw_enter = saw_enter or entered
+            last_alternate_enter = entered
         tail = data[-32:]
 
     def read_ready() -> bool:
@@ -118,6 +182,13 @@ def run_once(
         return True
 
     try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        start = time.perf_counter()
+        deadline = start + timeout
+        # Release the child only after the PTY has its final dimensions.
+        os.write(ready_write, b"x")
+        os.close(ready_write)
+        ready_write = -1
         while status is None:
             if time.perf_counter() >= deadline:
                 raise TimeoutError(f"lolblood did not exit within {timeout:g}s")
@@ -133,25 +204,21 @@ def run_once(
                 break
     except BaseException:
         if status is None:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                os.waitpid(pid, 0)
-            except ChildProcessError:
-                pass
+            _shutdown_child(pid, fd)
         raise
     finally:
+        if ready_write >= 0:
+            os.close(ready_write)
         os.close(fd)
 
     exit_code = os.waitstatus_to_exitcode(status)
     if exit_code != 0:
         raise RuntimeError(f"lolblood exited with status {exit_code}")
-    if not saw_enter or not saw_exit:
+    if not saw_enter or last_alternate_enter is not False:
         raise RuntimeError(
             "lolblood did not restore the alternate screen; "
-            f"output_bytes={output_bytes}, enter={saw_enter}, exit={saw_exit}"
+            f"output_bytes={output_bytes}, enter={saw_enter}, "
+            f"restored={last_alternate_enter is False}"
         )
     return {
         "seconds": time.perf_counter() - start,
