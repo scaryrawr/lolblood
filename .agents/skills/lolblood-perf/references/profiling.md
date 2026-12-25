@@ -168,6 +168,6 @@ Benchmarks declaring `needs` are refused; keep the benchmark harness free of ser
 4. For hot-path counters, warm up and compare deltas of `std.perf.heap_allocs()`, `std.perf.heap_bytes()`, and `std.perf.buffer_copies()`. These are cumulative per-thread counters, not live RSS. Use `std.perf.now_ns()` for local timings and `black_box()` to keep a result alive.
 5. Put `@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)` on a private test wrapper when a regression budget is useful. Budgets stop inlining, so do not put them on the hot function itself.
 6. Re-run the same samply profile and alternate the PTY benchmarks. Use native Blood comparisons only for non-TTY or focused workloads, and verify behavior with the repository tests rather than requiring byte-identical animation output.
-7. Run `blood test` and `python3 -m unittest discover -s tests -v`. At the finish, run `blood check`, `blood lint`, and `blood build` if a binary is required.
+7. Build first when a binary is required (`blood build`), then run `blood test` and `python3 -m unittest discover -s tests -v`; the Python PTY tests use `./lolblood`. At the finish, run `blood check` and `blood lint`.
 
 Report confirmed facts separately from hypotheses. Include the exact commands, before/after metrics, profile paths, artifact verification, tests run, and any checks skipped or failed. A single faster wall-time run is not enough evidence for an optimization claim.

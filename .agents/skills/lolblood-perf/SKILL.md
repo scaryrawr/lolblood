@@ -43,6 +43,6 @@ For an interactive Blood-managed recording, `blood profile lolblood.main --sampl
 - Use Blood's native profiles for non-TTY or pure-function workloads, `blood profile --alloc` and `--heap-live` for allocation investigations, and `blood bench` for focused `bench_*` functions. Blood profile captures target stdio; it is not a command-mode TUI runner.
 - Make one hypothesis-driven change. Re-run the same workload, check output and tests, and alternate old/new PTY benchmarks for timing comparisons.
 - `blood map --hotspots` can prioritize code reading, but it reports static call/expression density, not runtime cost.
-- Finish with `blood test`, `python3 -m unittest discover -s tests -v`, `blood check`, `blood lint`, and `blood build` when a binary is needed.
+- Build first when a binary is needed (`blood build`), then run `blood test`, `python3 -m unittest discover -s tests -v`, `blood check`, and `blood lint`; the Python PTY tests use `./lolblood`.
 
 Detailed commands, optional folded-stack SVG export, counter rules, and the reporting template are in `references/profiling.md`.
