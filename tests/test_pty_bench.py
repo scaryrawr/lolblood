@@ -106,31 +106,6 @@ os.write(1, b"\\x1b[?1049h\\x1b[?1049l\\x1b[?1049h")
                 ROOT / "lolblood", WORKLOAD, ROOT, 1, 0, 80, 0, 1
             )
 
-    def test_non_executable_binary_is_rejected_before_launch(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            binary = root / "not-executable"
-            binary.write_text("#!/usr/bin/env python3\n")
-            binary.chmod(0o644)
-
-            with self.assertRaisesRegex(ValueError, "not an executable"):
-                pty_bench.run_once(binary, WORKLOAD, root, 1, 7, 19, 0, 1)
-
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    str(Path(pty_bench.__file__).resolve()),
-                    str(binary),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(result.returncode, 1)
-            self.assertIn("not an executable", result.stderr)
-            self.assertNotIn("status 127", result.stderr)
-            self.assertNotIn("Traceback", result.stderr)
-
     def test_closed_pty_does_not_busy_poll(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

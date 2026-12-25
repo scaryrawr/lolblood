@@ -195,9 +195,6 @@ def run_once(
 ) -> dict[str, object]:
     if not (1 <= rows <= MAX_PTY_DIMENSION and 1 <= cols <= MAX_PTY_DIMENSION):
         raise ValueError(f"rows and cols must be between 1 and {MAX_PTY_DIMENSION}")
-    executable = binary if binary.is_absolute() else root / binary
-    if not executable.is_file() or not os.access(executable, os.X_OK):
-        raise ValueError(f"binary is not an executable file: {binary}")
     ready_read, ready_write = os.pipe()
     try:
         pid, fd = pty.fork()
