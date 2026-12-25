@@ -73,26 +73,6 @@ os.write(1, b"\\x1b[?1049h\\x1b[?1049l")
             self.assertEqual(geometry.read_text(), "19x7")
             self.assertTrue(result["alternate_screen"])
 
-    def test_successful_run_cleans_up_process_group(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            binary = make_binary(
-                root,
-                """
-import os
-os.write(1, b"\\x1b[?1049h\\x1b[?1049l")
-""",
-            )
-            with mock.patch.object(
-                pty_bench,
-                "_signal_process_group",
-                wraps=pty_bench._signal_process_group,
-            ) as signal_group:
-                result = run_fake(binary, root)
-
-            self.assertTrue(result["alternate_screen"])
-            signal_group.assert_called_once_with(mock.ANY, signal.SIGKILL)
-
     def test_reentry_after_exit_is_not_restored(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

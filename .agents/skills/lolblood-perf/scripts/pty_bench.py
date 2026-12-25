@@ -38,14 +38,6 @@ def _signal_process_group(pid: int, sig: int) -> None:
         os.killpg(pid, sig)
     except ProcessLookupError:
         pass
-    except PermissionError:
-        # macOS can report EPERM while a reaped group's zombies are disappearing.
-        try:
-            os.getpgid(pid)
-        except ProcessLookupError:
-            pass
-        else:
-            raise
 
 
 def _shutdown_child(pid: int, fd: int) -> None:
@@ -309,14 +301,13 @@ def run_once(
     except BaseException:
         if status is None:
             _shutdown_child(pid, fd)
+        else:
+            _signal_process_group(pid, signal.SIGKILL)
         raise
     finally:
         if ready_write >= 0:
             os.close(ready_write)
         os.close(fd)
-        if status is not None:
-            # Do not leave idle descendants running into later measurements.
-            _signal_process_group(pid, signal.SIGKILL)
 
     exit_code = os.waitstatus_to_exitcode(status)
     if exit_code != 0:
