@@ -26,7 +26,6 @@ ALTERNATE_TRANSITION = re.compile(
     re.escape(ALTERNATE_ENTER) + b"|" + re.escape(ALTERNATE_EXIT)
 )
 SHUTDOWN_GRACE_SECONDS = 1.0
-MAX_PTY_DIMENSION = 65535
 
 
 def _shutdown_child(pid: int, fd: int) -> None:
@@ -84,13 +83,6 @@ def positive_int(value: str) -> int:
     return parsed
 
 
-def pty_dimension(value: str) -> int:
-    parsed = positive_int(value)
-    if parsed > MAX_PTY_DIMENSION:
-        raise argparse.ArgumentTypeError(f"must be at most {MAX_PTY_DIMENSION}")
-    return parsed
-
-
 def nonnegative_int(value: str) -> int:
     parsed = int(value)
     if parsed < 0:
@@ -122,8 +114,6 @@ def run_once(
     delay: float,
     timeout: float,
 ) -> dict[str, object]:
-    if not (1 <= rows <= MAX_PTY_DIMENSION and 1 <= cols <= MAX_PTY_DIMENSION):
-        raise ValueError(f"rows and cols must be between 1 and {MAX_PTY_DIMENSION}")
     ready_read, ready_write = os.pipe()
     try:
         pid, fd = pty.fork()
@@ -254,8 +244,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="path to the lolblood executable")
     parser.add_argument("--frames", type=positive_int, default=200)
-    parser.add_argument("--rows", type=pty_dimension, default=24)
-    parser.add_argument("--cols", type=pty_dimension, default=80)
+    parser.add_argument("--rows", type=positive_int, default=24)
+    parser.add_argument("--cols", type=positive_int, default=80)
     parser.add_argument("--delay", type=nonnegative_float, default=0.01)
     parser.add_argument("--runs", type=positive_int, default=5)
     parser.add_argument("--warmup", type=nonnegative_int, default=1)
@@ -275,7 +265,7 @@ def main() -> int:
             run_once(binary, workload, root, args.frames, args.rows, args.cols, args.delay, args.timeout)
             for _ in range(args.runs)
         ]
-    except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+    except (OSError, RuntimeError, TimeoutError) as error:
         print(f"pty_bench: {error}", file=sys.stderr)
         return 1
 
