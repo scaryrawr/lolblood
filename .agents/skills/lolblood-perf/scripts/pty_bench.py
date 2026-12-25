@@ -32,17 +32,12 @@ SHUTDOWN_GRACE_SECONDS = 1.0
 MAX_PTY_DIMENSION = 65535
 
 
-def _signal_process_group(pid: int, sig: int) -> None:
-    """Signal the process group led by the PTY child."""
-    try:
-        os.killpg(pid, sig)
-    except ProcessLookupError:
-        pass
-
-
 def _shutdown_child(pid: int, fd: int) -> None:
     """Terminate and reap a child without leaving a blocked PTY writer."""
-    _signal_process_group(pid, signal.SIGTERM)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
 
     deadline = time.monotonic() + SHUTDOWN_GRACE_SECONDS
     pty_open = True
@@ -74,10 +69,11 @@ def _shutdown_child(pid: int, fd: int) -> None:
                 reaped = True
                 return
     finally:
-        # The main child may exit on SIGTERM while a descendant remains.
-        # Always finish by killing the group, even after reaping that child.
-        _signal_process_group(pid, signal.SIGKILL)
         if not reaped:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             try:
                 os.waitpid(pid, 0)
             except ChildProcessError:
@@ -103,20 +99,27 @@ def _wait_for_child(pid: int, timeout: float) -> tuple[int, bool]:
             status = result.get(timeout=timeout)
         except queue.Empty:
             timed_out = True
-            _signal_process_group(pid, signal.SIGTERM)
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
             try:
                 status = result.get(timeout=SHUTDOWN_GRACE_SECONDS)
             except queue.Empty:
-                status = None
-            _signal_process_group(pid, signal.SIGKILL)
-            if status is None:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 try:
                     status = result.get(timeout=1.0)
                 except queue.Empty as error:
                     raise RuntimeError("could not reap lolblood after SIGKILL") from error
     except BaseException:
-        _signal_process_group(pid, signal.SIGKILL)
         if thread.is_alive():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             try:
                 result.get(timeout=1.0)
             except queue.Empty:
@@ -301,8 +304,6 @@ def run_once(
     except BaseException:
         if status is None:
             _shutdown_child(pid, fd)
-        else:
-            _signal_process_group(pid, signal.SIGKILL)
         raise
     finally:
         if ready_write >= 0:

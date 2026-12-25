@@ -196,7 +196,6 @@ time.sleep(0.3)
         pid = os.fork()
         if pid == 0:
             try:
-                os.setpgid(0, 0)
                 os.close(ready_read)
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 os.write(ready_write, b"x")
@@ -210,16 +209,16 @@ time.sleep(0.3)
         reaped = False
         try:
             self.assertEqual(os.read(ready_read, 1), b"x")
-            real_killpg = pty_bench.os.killpg
+            real_kill = pty_bench.os.kill
             signals = []
 
-            def tracked_killpg(process_group: int, sig: int) -> None:
+            def tracked_kill(child_pid: int, sig: int) -> None:
                 signals.append(sig)
-                real_killpg(process_group, sig)
+                real_kill(child_pid, sig)
 
             with (
                 mock.patch.object(pty_bench, "SHUTDOWN_GRACE_SECONDS", 0.05),
-                mock.patch.object(pty_bench.os, "killpg", new=tracked_killpg),
+                mock.patch.object(pty_bench.os, "kill", new=tracked_kill),
             ):
                 status, timed_out = pty_bench._wait_for_child(pid, 0.05)
 
@@ -247,7 +246,6 @@ time.sleep(0.3)
         pid = os.fork()
         if pid == 0:
             try:
-                os.setpgid(0, 0)
                 os.close(ready_read)
                 os.close(output_read)
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -263,16 +261,16 @@ time.sleep(0.3)
         reaped = False
         try:
             self.assertEqual(os.read(ready_read, 1), b"x")
-            real_killpg = pty_bench.os.killpg
+            real_kill = pty_bench.os.kill
             signals = []
 
-            def tracked_killpg(process_group: int, sig: int) -> None:
+            def tracked_kill(child_pid: int, sig: int) -> None:
                 signals.append(sig)
-                real_killpg(process_group, sig)
+                real_kill(child_pid, sig)
 
             with (
                 mock.patch.object(pty_bench, "SHUTDOWN_GRACE_SECONDS", 0.05),
-                mock.patch.object(pty_bench.os, "killpg", new=tracked_killpg),
+                mock.patch.object(pty_bench.os, "kill", new=tracked_kill),
             ):
                 pty_bench._shutdown_child(pid, output_read)
 
@@ -291,89 +289,6 @@ time.sleep(0.3)
                 except ChildProcessError:
                     pass
             for fd in (ready_read, output_read):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-
-    def test_shutdown_signals_descendant_process_group(self) -> None:
-        ready_read, ready_write = os.pipe()
-        term_read, term_write = os.pipe()
-        output_read, output_write = os.pipe()
-        pid = os.fork()
-        if pid == 0:
-            try:
-                os.setpgid(0, 0)
-                os.close(ready_read)
-                os.close(term_read)
-                os.close(output_read)
-                os.close(output_write)
-                descendant = os.fork()
-                if descendant == 0:
-                    def on_term(signum: int, frame: object) -> None:
-                        os.write(term_write, b"T")
-
-                    signal.signal(signal.SIGTERM, on_term)
-                    os.write(ready_write, b"D")
-                    os.close(ready_write)
-                    while True:
-                        time.sleep(1)
-                os.close(term_write)
-                # The main child exits on SIGTERM; the descendant must still
-                # receive the final process-group SIGKILL.
-                os.write(ready_write, b"M")
-                os.close(ready_write)
-                while True:
-                    time.sleep(1)
-            except BaseException:
-                os._exit(127)
-
-        os.close(ready_write)
-        os.close(term_write)
-        os.close(output_write)
-        reaped = False
-        try:
-            ready = []
-            for _ in range(2):
-                self.assertTrue(
-                    pty_bench.select.select([ready_read], [], [], 2)[0]
-                )
-                ready.append(os.read(ready_read, 1))
-            self.assertEqual(set(ready), {b"M", b"D"})
-
-            real_killpg = pty_bench.os.killpg
-            signals = []
-
-            def tracked_killpg(process_group: int, sig: int) -> None:
-                signals.append(sig)
-                real_killpg(process_group, sig)
-
-            with (
-                mock.patch.object(pty_bench, "SHUTDOWN_GRACE_SECONDS", 0.05),
-                mock.patch.object(pty_bench.os, "killpg", new=tracked_killpg),
-            ):
-                pty_bench._shutdown_child(pid, output_read)
-            reaped = True
-
-            self.assertEqual(signals, [signal.SIGTERM, signal.SIGKILL])
-            self.assertTrue(pty_bench.select.select([term_read], [], [], 1)[0])
-            self.assertEqual(os.read(term_read, 1), b"T")
-        finally:
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                # The group may already be gone after the final SIGKILL.
-                pass
-            if not reaped:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                try:
-                    os.waitpid(pid, 0)
-                except ChildProcessError:
-                    pass
-            for fd in (ready_read, term_read, output_read):
                 try:
                     os.close(fd)
                 except OSError:
