@@ -232,8 +232,13 @@ pub fn Engine.wants_input(e: Engine) -> bool {
     !e.eof && e.pending.len() < PENDING_CAP
 }
 
-/// The pipe reached end of input.
+/// The pipe or PTY reached end of input.
 pub fn Engine.end_input(mut e: Engine) {
+    // The drain still moves the host cursor to paint the liquid.
+    if e.displayed_cursor is .Some(cursor) && cursor.visible {
+        e.out.push_str("\x1b[?25l")
+    }
+    e.displayed_cursor = .None
     e.eof = true
 }
 

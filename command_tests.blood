@@ -35,6 +35,31 @@ test "liquid redraws preserve the published cursor during synchronized output" {
     assert e.out.to_str()?.ends_with("\x1b[5;9H\x1b[?25l")
 }
 
+test "command exit hides the cursor until the drain animation ends" {
+    let e: Engine = Engine.for_command(6, 20, Options.default())
+    e.push(std.bytes.of_str("prompt"))
+    e.tick()
+    assert e.out.to_str()?.ends_with("\x1b[?25h")
+    e.out.clear()
+
+    e.end_input()
+    e.rend.invalidate()
+    e.tick()
+    let first: str = e.out.to_str()?
+    assert first.starts_with("\x1b[?25l\x1b[?2026h")
+    assert !first.contains("\x1b[?25h")
+    e.out.clear()
+
+    while !e.finished() {
+        e.tick()
+        if !e.finished() {
+            assert !e.out.to_str()?.contains("\x1b[?25h")
+            e.out.clear()
+        }
+    }
+    assert e.out.to_str()?.ends_with("\x1b[?25h\x1b[?1049l")
+}
+
 test "foreground draws and answers queries between liquid ticks" {
     let e: Engine = Engine.for_command(6, 20, Options.default())
     e.push(std.bytes.of_str("Q"))
