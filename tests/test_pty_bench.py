@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import errno
 import importlib.util
+import os
 from pathlib import Path
+import signal
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -82,6 +86,26 @@ os.write(1, b"\\x1b[?1049h\\x1b[?1049l\\x1b[?1049h")
             with self.assertRaisesRegex(RuntimeError, "did not restore"):
                 run_fake(binary, root)
 
+    def test_out_of_range_dimensions_are_rejected(self) -> None:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(Path(pty_bench.__file__).resolve()),
+                "./lolblood",
+                "--rows",
+                "65536",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("Traceback", result.stderr)
+        with self.assertRaises(ValueError):
+            pty_bench.run_once(
+                ROOT / "lolblood", WORKLOAD, ROOT, 1, 0, 80, 0, 1
+            )
+
     def test_closed_pty_does_not_busy_poll(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -130,6 +154,60 @@ time.sleep(0.3)
 
             self.assertTrue(result["alternate_screen"])
             self.assertEqual(descriptor_polls_after_eof, 0)
+
+    def test_shutdown_escalates_to_sigkill(self) -> None:
+        ready_read, ready_write = os.pipe()
+        output_read, output_write = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(ready_read)
+                os.close(output_read)
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                os.write(ready_write, b"x")
+                os.close(ready_write)
+                while True:
+                    time.sleep(1)
+            except BaseException:
+                os._exit(127)
+
+        os.close(ready_write)
+        os.close(output_write)
+        reaped = False
+        try:
+            self.assertEqual(os.read(ready_read, 1), b"x")
+            real_kill = pty_bench.os.kill
+            signals = []
+
+            def tracked_kill(child_pid: int, sig: int) -> None:
+                signals.append(sig)
+                real_kill(child_pid, sig)
+
+            with (
+                mock.patch.object(pty_bench, "SHUTDOWN_GRACE_SECONDS", 0.05),
+                mock.patch.object(pty_bench.os, "kill", new=tracked_kill),
+            ):
+                pty_bench._shutdown_child(pid, output_read)
+
+            self.assertEqual(signals, [signal.SIGTERM, signal.SIGKILL])
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+            reaped = True
+        finally:
+            if not reaped:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    os.waitpid(pid, 0)
+                except ChildProcessError:
+                    pass
+            for fd in (ready_read, output_read):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     def test_timeout_kills_a_sigterm_ignoring_child(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
