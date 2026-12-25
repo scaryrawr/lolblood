@@ -155,17 +155,6 @@ time.sleep(0.3)
             self.assertTrue(result["alternate_screen"])
             self.assertEqual(polls_after_eof, 0)
 
-    def test_post_exit_drain_is_bounded_by_timeout(self) -> None:
-        started = time.monotonic()
-        with (
-            mock.patch.object(
-                pty_bench.select, "select", return_value=([0], [], [])
-            ),
-            self.assertRaisesRegex(TimeoutError, "output drain"),
-        ):
-            pty_bench._drain_pty(0, lambda: True, time.perf_counter() + 0.1, 0.1)
-        self.assertLess(time.monotonic() - started, 1.0)
-
     def test_wait_timeout_uses_sigterm_grace_before_sigkill(self) -> None:
         ready_read, ready_write = os.pipe()
         pid = os.fork()

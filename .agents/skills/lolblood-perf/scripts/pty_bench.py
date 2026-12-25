@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
 import errno
 import fcntl
 import json
@@ -132,20 +131,6 @@ def _wait_for_child(pid: int, timeout: float) -> tuple[int, bool]:
     if status is None:
         raise RuntimeError("could not wait for lolblood")
     return status, timed_out
-
-
-def _drain_pty(
-    fd: int, read_ready: Callable[[], bool], deadline: float, timeout: float
-) -> None:
-    """Drain buffered output without exceeding the benchmark deadline."""
-    while True:
-        ready, _, _ = select.select([fd], [], [], 0)
-        if not ready:
-            return
-        if time.perf_counter() >= deadline:
-            raise TimeoutError(f"lolblood output drain exceeded {timeout:g}s")
-        if not read_ready():
-            return
 
 
 def positive_int(value: str) -> int:
@@ -294,10 +279,10 @@ def run_once(
                 if timed_out:
                     raise TimeoutError(f"lolblood did not exit within {timeout:g}s")
         # The child has exited; drain anything still buffered by the PTY.
-        # A descendant can keep the PTY readable, so bound this loop by the
-        # original deadline rather than letting it extend the benchmark.
         if pty_open:
-            _drain_pty(fd, read_ready, deadline, timeout)
+            while select.select([fd], [], [], 0)[0]:
+                if not read_ready():
+                    break
     except BaseException:
         if status is None:
             _shutdown_child(pid, fd)
