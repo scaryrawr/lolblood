@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
 import time
 
@@ -46,6 +47,13 @@ def main() -> int:
     try:
         render(args.frames, args.rows, args.cols, args.delay)
     except BrokenPipeError:
+        # Python flushes stdout again during interpreter shutdown. Replace the
+        # failed descriptor so that flush cannot turn a clean early exit into 120.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
         return 0
     return 0
 
