@@ -76,6 +76,20 @@ pub fn target_for(s: CellSample, top: u32, bot: u32, flat: bool) -> Target {
     Target { kind: KIND_GLYPH, cp: s.cp, fg: glyph_color(s.fg), bg: bg, attrs: s.attrs }
 }
 
+/// Blood keeps its original treatment byte-for-byte. Single-hue themes keep
+/// the animated liquid in open cells but give ink a stable background.
+pub fn themed_target_for(s: CellSample, top: u32, bot: u32, flat: bool, theme: Theme) -> Target {
+    if theme == .Blood { return target_for(s, top, bot, flat) }
+    let target: Target = target_for(s, top, bot, flat)
+    if target.kind == KIND_SKIP { return target }
+    if s.bg != DEFAULT_COLOR { target.bg = s.bg }
+    if target.kind == KIND_GLYPH || (target.attrs & ATTR_UNDERLINE) != 0 {
+        if s.bg == DEFAULT_COLOR { target.bg = theme_text_bg(theme) }
+        target.fg = theme_ink(s.fg, target.bg)
+    }
+    target
+}
+
 /// How far the terminal's cell is from what it should show, as a number a
 /// renderer can rank: `255` means it must be rewritten (different glyph,
 /// attributes, glyph color, or kind of cell), anything lower is the largest
@@ -141,6 +155,7 @@ pub struct Renderer {
     pub rows: u64,
     pub cols: u64,
     pub flat: bool,
+    pub theme: Theme = .Blood,
     pub threshold: u32,
     /// Most liquid-only cells rewritten per frame; glyph changes always go through.
     pub budget: u64,
@@ -333,7 +348,7 @@ pub fn Renderer.render(mut r: Renderer, samples: [CellSample], pixels: [u32], gr
     for row in 0..r.rows {
         for col in 0..cols {
             let i: u64 = row * cols + col
-            let want: Target = target_for(samples[i], pixels[2 * row * cols + col], pixels[(2 * row + 1) * cols + col], r.flat)
+            let want: Target = themed_target_for(samples[i], pixels[2 * row * cols + col], pixels[(2 * row + 1) * cols + col], r.flat, r.theme)
             r.want[i] = want
             let e: u32 = if want.kind == KIND_SKIP { 0 } else { target_error(r.prev[i], want) }
             if want.kind == KIND_SKIP {
@@ -347,25 +362,44 @@ pub fn Renderer.render(mut r: Renderer, samples: [CellSample], pixels: [u32], gr
             r.err[i] = e.to_u8()
         }
     }
-    // the drift level above which the budget is spent
+    // Spend the budget worst-first, including part of a tied bucket. Dropping
+    // that whole bucket can leave equally drifted cells stale indefinitely.
     let room: u64 = if r.budget > must { r.budget - must } else { 0 }
-    let cut: u32 = r.threshold + 1
+    let cut: u32 = r.threshold
     let seen: u64 = 0
+    let ties: u64 = 0
+    let tie_count: u64 = 0
     let level: u32 = 254
     let found: bool = false
     while level > r.threshold && !found {
-        seen += r.hist[level.to_u64()]
-        if seen > room {
-            cut = level + 1
+        let count: u64 = r.hist[level.to_u64()]
+        if seen + count > room {
+            cut = level
+            ties = room - seen
+            tie_count = count
             found = true
+        } else {
+            seen += count
         }
         level -= 1
     }
     let wrote: u64 = 0
+    let tie_acc: u64 = 0
     for row in 0..r.rows {
         for col in 0..cols {
             let i: u64 = row * cols + col
-            if r.err[i].to_u32() >= cut {
+            let e: u32 = r.err[i].to_u32()
+            let draw: bool = e == 255 || e > cut
+            if e == cut && ties > 0 {
+                // Spread tied updates across the screen, rather than painting
+                // a solid chunk of rows and leaving the rest visibly behind.
+                tie_acc += ties
+                if tie_acc >= tie_count {
+                    tie_acc -= tie_count
+                    draw = true
+                }
+            }
+            if draw {
                 let want: Target = r.want[i]
                 if wrote == 0 {
                     out.push_str("\x1b[?2026h")

@@ -1,0 +1,90 @@
+namespace lolblood
+
+/// The original blood pool or a single-hue liquid palette.
+@derive(Copy, Eq)
+pub enum Theme { Blood, Tint(u32) }
+
+/// Bright palettes reveal 64-step posterization that the dark blood hides.
+/// 256 steps fit the existing u8 hysteresis grid without increasing its size.
+pub const TINT_STEPS: u64 = 256
+
+/// Named tints use RGB colors, not terminal palette indices.
+pub fn parse_theme(name: str) -> Option<Theme> {
+    match name {
+        "blood" | "default" => return .Some(.Blood),
+        "red" => return .Some(.Tint(0xFF3030)),
+        "orange" => return .Some(.Tint(0xFF8800)),
+        "yellow" => return .Some(.Tint(0xFFE600)),
+        "green" => return .Some(.Tint(0x30E860)),
+        "cyan" | "aqua" => return .Some(.Tint(0x00E5FF)),
+        "blue" => return .Some(.Tint(0x3388FF)),
+        "purple" => return .Some(.Tint(0xAA55FF)),
+        "magenta" => return .Some(.Tint(0xFF00DD)),
+        "pink" => return .Some(.Tint(0xFF77BB)),
+        "white" => return .Some(.Tint(0xFFFFFF)),
+        "black" => return .Some(.Tint(0x000000)),
+        _ => (),
+    }
+    let start: u64 = if name.starts_with("#") { 1 } else if name.starts_with("0x") { 2 } else { return .None }
+    let digits: u64 = name.len() - start
+    if digits != 3 && digits != 6 { return .None }
+    let rgb: u32 = 0
+    for i in start..name.len() {
+        let c: u8 = name.byte(i)
+        let n: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { return .None }
+        rgb = (rgb << 4) | n
+    }
+    if digits == 3 {
+        rgb = pack_rgb(((rgb >> 8) & 15) * 17, ((rgb >> 4) & 15) * 17, (rgb & 15) * 17)
+    }
+    .Some(.Tint(rgb))
+}
+
+/// A single hue with shaded troughs and crests, not multicolor bands.
+pub fn theme_ramp(theme: Theme) -> Vec<u32> {
+    match theme {
+        .Blood => blood_ramp(),
+        .Tint(c) => {
+            // Pure black still needs charcoal highlights to show its ripples.
+            let hue: u32 = if c == 0 { 0x404040 } else { c }
+            let stops: Vec<u32> = [scale_rgb(hue, 0.12), scale_rgb(hue, 0.45), hue, mix_rgb(hue, 0xFFFFFF, 0.25)]
+            let out: Vec<u32> = Vec.with_capacity(TINT_STEPS)
+            for i in 0..TINT_STEPS {
+                let p: f64 = i.to_f64() * 3.0 / (TINT_STEPS - 1).to_f64()
+                let s: u64 = std.num.min(p.to_u64(), 2)
+                out.push(mix_rgb(stops[s], stops[s + 1], p - s.to_f64()))
+            }
+            out
+        },
+    }
+}
+
+/// Ink sits on one fixed shade near the resting pool level, so a passing
+/// crest cannot change its contrast or flip black/white foreground colors.
+pub fn theme_text_bg(theme: Theme) -> u32 {
+    match theme {
+        .Blood => BONE,
+        .Tint(c) => mix_rgb(scale_rgb(c, 0.45), c, 0.5),
+    }
+}
+
+priv fn linear_channel(c: u32) -> f64 {
+    let v: f64 = c.to_f64() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+pub fn luminance(c: u32) -> f64 {
+    0.2126 * linear_channel(red_of(c)) + 0.7152 * linear_channel(green_of(c)) + 0.0722 * linear_channel(blue_of(c))
+}
+
+pub fn contrast_ratio(a: u32, b: u32) -> f64 {
+    let la: f64 = luminance(a)
+    let lb: f64 = luminance(b)
+    (std.f64.max(la, lb) + 0.05) / (std.f64.min(la, lb) + 0.05)
+}
+
+/// Keep source ink where legible; otherwise choose the higher-contrast ink.
+pub fn theme_ink(fg: u32, bg: u32) -> u32 {
+    if fg != DEFAULT_COLOR && contrast_ratio(fg, bg) >= 4.5 { return fg }
+    if contrast_ratio(0x000000, bg) >= contrast_ratio(0xFFFFFF, bg) { 0x000000 } else { 0xFFFFFF }
+}

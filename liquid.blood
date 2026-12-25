@@ -82,7 +82,7 @@ pub const HALF_X: f64 = -0.2445
 pub const HALF_Y: f64 = -0.2989
 pub const HALF_Z: f64 = 0.9225
 
-/// The blood pool: a damped height field at half-block resolution (two
+/// The liquid pool: a damped height field at half-block resolution (two
 /// square pixels per terminal row), so ripples are round on screen.
 ///
 /// Every grid carries a one-pixel mirror border (`stride = w + 2`) that keeps
@@ -98,6 +98,7 @@ pub struct Liquid {
     pub blur: Vec<f64>,
     pub taps: Vec<f64>,
     pub ramp: Vec<u32>,
+    pub theme: Theme = .Blood,
     pub vignette: Vec<f64>,
     pub hold: Vec<u8>,
     pub crowd: f64,
@@ -157,6 +158,11 @@ pub fn Liquid.with_settings(rows: u64, cols: u64, thickness: f64, splashiness: f
 /// A pool with explicit tuning multipliers. Direct callers get the same
 /// bounds as the command line, and non-finite values fall back to defaults.
 pub fn Liquid.with_tuning(rows: u64, cols: u64, thickness: f64, splashiness: f64, drips: f64) -> Liquid {
+    Liquid.with_theme(rows, cols, thickness, splashiness, drips, .Blood)
+}
+
+/// Explicit color model with the same bounded physical tuning.
+pub fn Liquid.with_theme(rows: u64, cols: u64, thickness: f64, splashiness: f64, drips: f64, theme: Theme) -> Liquid {
     let thick: f64 = if std.f64.is_finite(thickness) { std.num.clamp(thickness, MIN_THICKNESS, MAX_THICKNESS) } else { DEFAULT_THICKNESS }
     let splash: f64 = if std.f64.is_finite(splashiness) { std.num.clamp(splashiness, MIN_SPLASHINESS, MAX_SPLASHINESS) } else { DEFAULT_SPLASHINESS }
     let drip: f64 = if std.f64.is_finite(drips) { std.num.clamp(drips, MIN_DRIPS, MAX_DRIPS) } else { DEFAULT_DRIPS }
@@ -199,7 +205,8 @@ pub fn Liquid.with_tuning(rows: u64, cols: u64, thickness: f64, splashiness: f64
         force: zeros(n),
         blur: zeros(n),
         taps: taps,
-        ramp: blood_ramp(),
+        ramp: theme_ramp(theme),
+        theme: theme,
         vignette: vignette,
         hold: held,
         crowd: 0.0,
@@ -230,7 +237,7 @@ pub fn Liquid.rand(mut l: Liquid) -> f64 {
 /// wall; pushed out, the pool slumps after it. Either way a wave rolls across
 /// and bounces back.
 pub fn Liquid.resized(l: Liquid, rows: u64, cols: u64) -> Liquid {
-    let n: Liquid = Liquid.with_tuning(rows, cols, l.thickness, l.splashiness, l.drips)
+    let n: Liquid = Liquid.with_theme(rows, cols, l.thickness, l.splashiness, l.drips, l.theme)
     let w: u64 = std.num.min(l.w, n.w)
     let h: u64 = std.num.min(l.h, n.h)
     let level: f64 = 0.0
@@ -510,10 +517,10 @@ priv fn slope_response(u: f64) -> f64 {
 }
 
 /// Shade the surface into `out` (`w * h` packed `0xRRGGBB`, row-major, no
-/// border). Waves bend the surface normal: slopes facing the light brighten
-/// toward arterial red, slopes facing away sink into clotted black, and the
-/// steepest lit slopes carry a wet glint. Everything folds into one tone that
-/// is quantized to `RAMP_STEPS` palette entries (with a little hysteresis), so
+/// border). Waves bend the surface normal: slopes facing the light brighten,
+/// slopes facing away darken, and the steepest lit slopes carry a wet glint.
+/// The palette maps this lighting and height into one tone, quantized to
+/// 64 blood or 256 tint entries (with a little hysteresis), so
 /// neighbouring pixels share exact colors and a calm surface stays put.
 /// `alpha` dims the whole pool (the drain at the end of a stream).
 pub fn Liquid.shade(mut l: Liquid, alpha: f64, mut out: Vec<u32>) {
@@ -521,7 +528,7 @@ pub fn Liquid.shade(mut l: Liquid, alpha: f64, mut out: Vec<u32>) {
     let stride: u64 = l.stride
     let flat_diffuse: f64 = LIGHT_Z
     let glint_span: f64 = 1.0 - HALF_Z
-    let top: f64 = (RAMP_STEPS - 1).to_f64()
+    let top: f64 = (l.ramp.len() - 1).to_f64()
     for y in 0..l.h {
         for x in 0..l.w {
             let i: u64 = (y + 1) * stride + x + 1

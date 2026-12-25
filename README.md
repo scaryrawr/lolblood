@@ -42,6 +42,8 @@ COMMAND | lolblood [options]
 lolblood [options] -- COMMAND [args...]
 
   --fps N      frames per second, 5-120 (default 30)
+  --theme MODEL
+               blood (default), a color name, or '#RGB'/'#RRGGBB'
   --mouse MODE command mode: auto (default), always, or off
   --speed N    bulk text scrolls at about N lines per second (default 90) and
                speeds up while a backlog lasts
@@ -113,6 +115,29 @@ lolblood [options] -- COMMAND [args...]
   and visible drips arrive: `0` disables them, and higher values make them more
   frequent. Use `--splashiness 0 --drips 0` for a still pool; existing waves still
   settle naturally.
+- **Choose a background** with `--theme`. `blood` (also `default`) keeps the
+  original animated dark red pool. Named and hex colors keep the same liquid
+  effects in a **single hue**, without busy rainbow bands or caustic patterns.
+  Glyphs sit on a fixed shade near the resting pool color, so passing ripples
+  never change their contrast or flip the foreground between black and white.
+  Named colors are `red`, `orange`, `yellow`, `green`, `cyan` (or `aqua`), `blue`,
+  `purple`, `magenta`, `pink`, `white`, and `black`. Custom colors accept `#RGB`,
+  `#RRGGBB`, or `0xRRGGBB`; quote `#` codes so the shell does not treat them as
+  comments. Default ink uses black or white for contrast, and source colors
+  are retained where readable. Explicit app backgrounds and reverse-video
+  attributes still work. LSD and ocean styles are not offered.
+
+  ```sh
+  sl -a | lolblood
+  lolblood --theme cyan -- fish
+  cmatrix | lolblood --theme purple
+  cat README.md | lolblood --theme '#40c9ff'
+  ```
+
+  Actual terminal captures (blood, blue, purple, white, black,
+  and a custom hex color):
+
+  ![Animated blood and single-hue liquid backgrounds](docs/themes.png)
 - **Ctrl+C** (or Ctrl+\\) in pipe mode gives the terminal back immediately and
   drops the rest of the stream. In command mode these keys go to the app;
   terminating lolblood externally restores the terminal and closes the child.
@@ -143,11 +168,15 @@ lolblood [options] -- COMMAND [args...]
    is quantized to a 64-step blood palette: black, clotted maroon, the resting
    pool, arterial red, a pinkish sheen at the very top. A pixel keeps its step
    until the tone is clearly past the boundary, so edges do not flicker.
+   Named and hex themes use a finer 256-step single-hue ramp with shaded troughs and crests;
+   text backgrounds remain stable while the open water ripples.
 5. **Drawing is a budgeted diff.** Open water is `▀` with one pool pixel as
    the foreground (top half) and one as the background (bottom half). Glyph
    changes are always written; liquid drift is ranked by how far a cell is
    from what the terminal shows, and only the worst quarter of the screen is
    redrawn per frame, so a calm pool costs nothing and a storm stays bounded.
+   If several cells tie at the budget boundary, updates are spread across that
+   group rather than skipping it and leaving stale color patches.
 
 ## Install
 
@@ -234,6 +263,9 @@ drag over `vim`) through `./lolblood` on an 80x24 pseudo terminal, redraws the
 recording with Pillow and encodes it with ffmpeg and gifsicle. It needs `sl`,
 `cmatrix`, `vim`, ffmpeg, gifsicle and fontconfig on the machine (it prefers
 Source Code Pro and takes whatever fontconfig falls back to).
+
+Regenerate the color-model comparison from the compiled binary with
+`uv run docs/make-themes.py` (Pillow, pyte, and fontconfig; no demo apps needed).
 
 ## License
 

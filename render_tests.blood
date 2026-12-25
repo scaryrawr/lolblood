@@ -320,3 +320,52 @@ test "stormy water is redrawn worst-first within the budget; the rest wait their
     }
     assert total == rows * cols
 }
+
+test "equal drift buckets spend the budget and cannot leave permanent stale patches" {
+    let r: Renderer = Renderer.new(2, 10, false, 1)
+    r.theme = .Tint(0x3388FF)
+    r.budget = 4
+    let samples: Vec<CellSample> = blank_samples(2, 10)
+    let calm: Vec<u32> = []
+    let changed: Vec<u32> = []
+    for _px in 0..40 {
+        calm.push(0x204080)
+        changed.push(0x285090)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert r.render(samples, calm, Map.new(), mut out) == 20
+    out.clear()
+    assert r.render(samples, changed, Map.new(), mut out) == 4
+    // Tied updates are distributed rather than forming a stripe of stale rows.
+    assert r.prev[4] == r.want[4]
+    assert r.prev[9] == r.want[9]
+    assert r.prev[14] == r.want[14]
+    assert r.prev[19] == r.want[19]
+    assert r.prev[0] != r.want[0]
+    for _frame in 0..4 {
+        out.clear()
+        assert r.render(samples, changed, Map.new(), mut out) == 4
+    }
+    for i in 0..20 { assert r.prev[i] == r.want[i] }
+    out.clear()
+    assert r.render(samples, changed, Map.new(), mut out) == 0
+}
+
+test "glyph changes always draw when tied liquid drift exhausts the budget" {
+    let r: Renderer = Renderer.new(1, 10, false, 1)
+    r.budget = 1
+    let samples: Vec<CellSample> = blank_samples(1, 10)
+    let calm: Vec<u32> = []
+    let changed: Vec<u32> = []
+    for _px in 0..20 {
+        calm.push(0x204080)
+        changed.push(0x285090)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    r.render(samples, calm, Map.new(), mut out)
+    samples[0] = plain('A')
+    out.clear()
+    assert r.render(samples, changed, Map.new(), mut out) == 1
+    assert r.prev[0].cp == 'A'
+    assert r.prev[1] != r.want[1]
+}

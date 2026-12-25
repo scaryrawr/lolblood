@@ -256,4 +256,5 @@ def main():
         print(f"{out.relative_to(DOCS.parent)}: {out.stat().st_size // 1024} KiB")
 
 
-main()
+if __name__ == "__main__":
+    main()
