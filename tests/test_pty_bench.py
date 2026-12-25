@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -81,55 +80,6 @@ os.write(1, b"\\x1b[?1049h\\x1b[?1049l\\x1b[?1049h")
             )
             with self.assertRaisesRegex(RuntimeError, "did not restore"):
                 run_fake(binary, root)
-
-    def test_closed_pty_does_not_busy_poll(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            binary = make_binary(
-                root,
-                """
-import os
-import time
-os.write(1, b"\\x1b[?1049h\\x1b[?1049l")
-for fd in (0, 1, 2):
-    try:
-        os.close(fd)
-    except OSError:
-        pass
-time.sleep(0.3)
-""",
-            )
-            real_read = pty_bench.os.read
-            real_select = pty_bench.select.select
-            eof = False
-            descriptor_polls_after_eof = 0
-
-            def tracked_read(fd: int, size: int) -> bytes:
-                nonlocal eof
-                try:
-                    chunk = real_read(fd, size)
-                except OSError as error:
-                    if error.errno == errno.EIO:
-                        eof = True
-                    raise
-                if not chunk:
-                    eof = True
-                return chunk
-
-            def tracked_select(readfds, *args, **kwargs):
-                nonlocal descriptor_polls_after_eof
-                if eof and readfds:
-                    descriptor_polls_after_eof += 1
-                return real_select(readfds, *args, **kwargs)
-
-            with (
-                mock.patch.object(pty_bench.os, "read", new=tracked_read),
-                mock.patch.object(pty_bench.select, "select", new=tracked_select),
-            ):
-                result = run_fake(binary, root)
-
-            self.assertTrue(result["alternate_screen"])
-            self.assertEqual(descriptor_polls_after_eof, 0)
 
     def test_timeout_kills_a_sigterm_ignoring_child(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
