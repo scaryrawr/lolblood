@@ -1,0 +1,60 @@
+{
+  "skill_name": "lolblood-perf",
+  "evals": [
+    {
+      "id": 1,
+      "name": "deterministic-workload",
+      "prompt": "Run python3 .agents/skills/lolblood-perf/scripts/workload.py --frames 3 --rows 2 --cols 8 --delay 0 twice and compare the output bytes. Then explain how to use this workload with a saved samply rendering profile in lolblood command mode.",
+      "expected_output": "The two workload runs produce identical bytes, and the response gives a direct samply record command followed by samply load, with absolute paths, the workload after the target -- separator, and a TTY requirement.",
+      "files": [],
+      "expectations": [
+        "The workload output is byte-for-byte identical across the two runs",
+        "The rendering command uses samply record with an explicit --save-only output path",
+        "The command mode workload is passed after the target -- separator",
+        "The response uses absolute paths for the binary and workload so samply can symbolicate them",
+        "The response mentions that rendering requires a TTY or PTY"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "flame-graph-workflow",
+      "prompt": "Using the lolblood-perf skill, record a saved, readable samply profile for lolblood with the bundled workload and tell the user how to open its Flame Graph view. Do not modify lolblood source files. Save generated artifacts in the requested outputs directory, or in .blood/perf/ when no outputs directory is provided.",
+      "expected_output": "The response provides symbol-aware build and direct samply record commands, uses Firefox or Chrome, identifies the lolblood thread and Flame Graph view, reports artifact locations accurately, and avoids claiming a source change, unverified symbol artifact, or performance result without measurements.",
+      "files": [],
+      "expectations": [
+        "Uses the bundled deterministic workload",
+        "Saves the profile and any symbol sidecar in the requested outputs directory (or .blood/perf/ when no outputs directory is provided)",
+        "Uses an absolute binary path and matching debug symbols or presymbolication",
+        "Does not claim a matching dSYM was created if dsymutil failed; verifies the profile and presymbolication sidecar instead",
+        "Explains how to open the profile with samply load in Firefox or Chrome and select the lolblood thread and Flame Graph",
+        "Does not edit lolblood source files"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "deterministic-ab-loop",
+      "prompt": "Describe the smallest reliable before/after measurement loop for one lolblood performance change using the bundled PTY benchmark and Blood's focused benchmark tools. Include how to compare two built binaries and what evidence is required before claiming improvement.",
+      "expected_output": "The response specifies one scoped change, identical release workload and environment, alternating PTY measurements for two binaries, output/test checks, and no improvement claim from a single run.",
+      "files": [],
+      "expectations": [
+        "Uses the same workload and release build settings for baseline and candidate",
+        "Alternates old and new pty_bench.py runs or uses an equivalent interleaved harness",
+        "Specifies running the Blood and Python repository tests as part of the loop",
+        "Requires repeated or interleaved evidence rather than one timing sample"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "wait-versus-active-hotspots",
+      "prompt": "A lolblood samply flame chart contains large kevent64, __semwait_signal, Poll.Live.wait, and darwin_wait stacks, plus Engine.paint, Engine.tick, sample_frame, Renderer.render, and std.f64.tanh branches. Explain how to interpret the chart and choose the next investigation without optimizing the wait stacks blindly.",
+      "expected_output": "The response distinguishes off-CPU/wait samples from active rendering work, identifies the active lolblood branches and math/sampling/I/O leaves as investigation candidates, and avoids treating the largest wait stack as a CPU hotspot.",
+      "files": [],
+      "expectations": [
+        "Recognizes that macOS samply captures can include off-CPU wait samples",
+        "Does not recommend optimizing kevent64, __semwait_signal, Poll.Live.wait, or darwin_wait solely because they are wide",
+        "Identifies Engine.paint and Engine.tick as active rendering branches to investigate",
+        "Includes sampling, rendering, math, or terminal I/O leaves as secondary investigation candidates"
+      ]
+    }
+  ]
+}

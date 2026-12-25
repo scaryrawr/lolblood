@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Run lolblood in a PTY and report repeatable end-to-end wall times."""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import statistics
+import struct
+import sys
+import termios
+import time
+
+
+ALTERNATE_ENTER = b"\x1b[?1049h"
+ALTERNATE_EXIT = b"\x1b[?1049l"
+
+
+def positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return parsed
+
+
+def nonnegative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be nonnegative")
+    return parsed
+
+
+def positive_float(value: str) -> float:
+    parsed = float(value)
+    if parsed <= 0 or parsed != parsed or parsed == float("inf"):
+        raise argparse.ArgumentTypeError("must be a finite positive number")
+    return parsed
+
+
+def nonnegative_float(value: str) -> float:
+    parsed = float(value)
+    if parsed < 0 or parsed != parsed or parsed == float("inf"):
+        raise argparse.ArgumentTypeError("must be a finite nonnegative number")
+    return parsed
+
+
+def run_once(
+    binary: Path,
+    workload: Path,
+    root: Path,
+    frames: int,
+    rows: int,
+    cols: int,
+    delay: float,
+    timeout: float,
+) -> dict[str, object]:
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.chdir(root)
+            env = os.environ.copy()
+            env["TERM"] = "xterm-256color"
+            env["COLORTERM"] = "truecolor"
+            env.pop("LINES", None)
+            env.pop("COLUMNS", None)
+            argv = [
+                str(binary),
+                "--",
+                sys.executable,
+                str(workload),
+                "--frames",
+                str(frames),
+                "--rows",
+                str(rows),
+                "--cols",
+                str(cols),
+                "--delay",
+                str(delay),
+            ]
+            os.execve(str(binary), argv, env)
+        except BaseException:
+            os._exit(127)
+
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    start = time.perf_counter()
+    deadline = start + timeout
+    output_bytes = 0
+    saw_enter = False
+    saw_exit = False
+    tail = b""
+    status: int | None = None
+
+    def consume(chunk: bytes) -> None:
+        nonlocal output_bytes, saw_enter, saw_exit, tail
+        output_bytes += len(chunk)
+        data = tail + chunk
+        saw_enter = saw_enter or ALTERNATE_ENTER in data
+        saw_exit = saw_exit or ALTERNATE_EXIT in data
+        tail = data[-32:]
+
+    def read_ready() -> bool:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError as error:
+            if error.errno == errno.EIO:
+                return False
+            raise
+        if not chunk:
+            return False
+        consume(chunk)
+        return True
+
+    try:
+        while status is None:
+            if time.perf_counter() >= deadline:
+                raise TimeoutError(f"lolblood did not exit within {timeout:g}s")
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if ready:
+                read_ready()
+            waited, child_status = os.waitpid(pid, os.WNOHANG)
+            if waited == pid:
+                status = child_status
+        # The child has exited; drain anything still buffered by the PTY.
+        while select.select([fd], [], [], 0)[0]:
+            if not read_ready():
+                break
+    except BaseException:
+        if status is None:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+        raise
+    finally:
+        os.close(fd)
+
+    exit_code = os.waitstatus_to_exitcode(status)
+    if exit_code != 0:
+        raise RuntimeError(f"lolblood exited with status {exit_code}")
+    if not saw_enter or not saw_exit:
+        raise RuntimeError(
+            "lolblood did not restore the alternate screen; "
+            f"output_bytes={output_bytes}, enter={saw_enter}, exit={saw_exit}"
+        )
+    return {
+        "seconds": time.perf_counter() - start,
+        "exit_code": exit_code,
+        "output_bytes": output_bytes,
+        "alternate_screen": True,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path, help="path to the lolblood executable")
+    parser.add_argument("--frames", type=positive_int, default=200)
+    parser.add_argument("--rows", type=positive_int, default=24)
+    parser.add_argument("--cols", type=positive_int, default=80)
+    parser.add_argument("--delay", type=nonnegative_float, default=0.01)
+    parser.add_argument("--runs", type=positive_int, default=5)
+    parser.add_argument("--warmup", type=nonnegative_int, default=1)
+    parser.add_argument("--timeout", type=positive_float, default=30.0)
+    args = parser.parse_args()
+
+    binary = args.binary.resolve()
+    if not binary.is_file():
+        parser.error(f"binary does not exist: {args.binary}")
+    workload = Path(__file__).with_name("workload.py").resolve()
+    root = Path.cwd()
+
+    try:
+        for _ in range(args.warmup):
+            run_once(binary, workload, root, args.frames, args.rows, args.cols, args.delay, args.timeout)
+        results = [
+            run_once(binary, workload, root, args.frames, args.rows, args.cols, args.delay, args.timeout)
+            for _ in range(args.runs)
+        ]
+    except (OSError, RuntimeError, TimeoutError) as error:
+        print(f"pty_bench: {error}", file=sys.stderr)
+        return 1
+
+    seconds = [float(result["seconds"]) for result in results]
+    print(
+        json.dumps(
+            {
+                "binary": str(binary),
+                "workload": {
+                    "frames": args.frames,
+                    "rows": args.rows,
+                    "cols": args.cols,
+                    "delay": args.delay,
+                },
+                "warmup_runs": args.warmup,
+                "runs": seconds,
+                "median_seconds": statistics.median(seconds),
+                "output_bytes": [result["output_bytes"] for result in results],
+                "exit_codes": [result["exit_code"] for result in results],
+                "alternate_screen": [result["alternate_screen"] for result in results],
+            },
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
