@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import queue
 import re
 import select
 import signal
@@ -17,6 +18,7 @@ import statistics
 import struct
 import sys
 import termios
+import threading
 import time
 
 
@@ -75,6 +77,60 @@ def _shutdown_child(pid: int, fd: int) -> None:
                 os.waitpid(pid, 0)
             except ChildProcessError:
                 pass
+
+
+def _wait_for_child(pid: int, timeout: float) -> tuple[int, bool]:
+    """Wait for child exit without polling; return status and timeout state."""
+    result: queue.Queue[int | None] = queue.Queue()
+
+    def wait() -> None:
+        try:
+            _, status = os.waitpid(pid, 0)
+            result.put(status)
+        except ChildProcessError:
+            result.put(None)
+
+    thread = threading.Thread(target=wait, daemon=True)
+    thread.start()
+    timed_out = False
+    try:
+        try:
+            status = result.get(timeout=timeout)
+        except queue.Empty:
+            timed_out = True
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                status = result.get(timeout=SHUTDOWN_GRACE_SECONDS)
+            except queue.Empty:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    status = result.get(timeout=1.0)
+                except queue.Empty as error:
+                    raise RuntimeError("could not reap lolblood after SIGKILL") from error
+    except BaseException:
+        if thread.is_alive():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                result.get(timeout=1.0)
+            except queue.Empty:
+                pass
+        thread.join(timeout=1.0)
+        raise
+    thread.join(timeout=1.0)
+    if thread.is_alive():
+        raise RuntimeError("child waiter did not finish")
+    if status is None:
+        raise RuntimeError("could not wait for lolblood")
+    return status, timed_out
 
 
 def positive_int(value: str) -> int:
@@ -212,13 +268,16 @@ def run_once(
                 ready, _, _ = select.select([fd], [], [], wait)
                 if ready:
                     read_ready()
+                waited, child_status = os.waitpid(pid, os.WNOHANG)
+                if waited == pid:
+                    status = child_status
             else:
-                # A closed PTY remains readable with EIO; sleep instead of
-                # busy-polling while the child finishes without descriptors.
-                select.select([], [], [], wait)
-            waited, child_status = os.waitpid(pid, os.WNOHANG)
-            if waited == pid:
+                # A closed PTY remains readable with EIO. Wait for the child
+                # directly so exit detection does not add polling delay.
+                child_status, timed_out = _wait_for_child(pid, remaining)
                 status = child_status
+                if timed_out:
+                    raise TimeoutError(f"lolblood did not exit within {timeout:g}s")
         # The child has exited; drain anything still buffered by the PTY.
         if pty_open:
             while select.select([fd], [], [], 0)[0]:

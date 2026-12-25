@@ -126,7 +126,7 @@ time.sleep(0.3)
             real_read = pty_bench.os.read
             real_select = pty_bench.select.select
             eof = False
-            descriptor_polls_after_eof = 0
+            polls_after_eof = 0
 
             def tracked_read(fd: int, size: int) -> bytes:
                 nonlocal eof
@@ -141,9 +141,9 @@ time.sleep(0.3)
                 return chunk
 
             def tracked_select(readfds, *args, **kwargs):
-                nonlocal descriptor_polls_after_eof
-                if eof and readfds:
-                    descriptor_polls_after_eof += 1
+                nonlocal polls_after_eof
+                if eof:
+                    polls_after_eof += 1
                 return real_select(readfds, *args, **kwargs)
 
             with (
@@ -153,7 +153,56 @@ time.sleep(0.3)
                 result = run_fake(binary, root)
 
             self.assertTrue(result["alternate_screen"])
-            self.assertEqual(descriptor_polls_after_eof, 0)
+            self.assertEqual(polls_after_eof, 0)
+
+    def test_wait_timeout_uses_sigterm_grace_before_sigkill(self) -> None:
+        ready_read, ready_write = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(ready_read)
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                os.write(ready_write, b"x")
+                os.close(ready_write)
+                while True:
+                    time.sleep(1)
+            except BaseException:
+                os._exit(127)
+
+        os.close(ready_write)
+        reaped = False
+        try:
+            self.assertEqual(os.read(ready_read, 1), b"x")
+            real_kill = pty_bench.os.kill
+            signals = []
+
+            def tracked_kill(child_pid: int, sig: int) -> None:
+                signals.append(sig)
+                real_kill(child_pid, sig)
+
+            with (
+                mock.patch.object(pty_bench, "SHUTDOWN_GRACE_SECONDS", 0.05),
+                mock.patch.object(pty_bench.os, "kill", new=tracked_kill),
+            ):
+                status, timed_out = pty_bench._wait_for_child(pid, 0.05)
+
+            self.assertTrue(timed_out)
+            self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+            self.assertEqual(signals, [signal.SIGTERM, signal.SIGKILL])
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+            reaped = True
+        finally:
+            if not reaped:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    os.waitpid(pid, 0)
+                except ChildProcessError:
+                    pass
+            os.close(ready_read)
 
     def test_shutdown_escalates_to_sigkill(self) -> None:
         ready_read, ready_write = os.pipe()
