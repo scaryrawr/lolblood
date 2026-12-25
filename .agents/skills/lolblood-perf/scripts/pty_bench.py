@@ -158,6 +158,7 @@ def run_once(
     last_alternate_enter: bool | None = None
     tail = b""
     status: int | None = None
+    pty_open = True
 
     def consume(chunk: bytes) -> None:
         nonlocal output_bytes, saw_enter, last_alternate_enter, tail
@@ -170,13 +171,16 @@ def run_once(
         tail = data[-32:]
 
     def read_ready() -> bool:
+        nonlocal pty_open
         try:
             chunk = os.read(fd, 65536)
         except OSError as error:
             if error.errno == errno.EIO:
+                pty_open = False
                 return False
             raise
         if not chunk:
+            pty_open = False
             return False
         consume(chunk)
         return True
@@ -190,18 +194,26 @@ def run_once(
         os.close(ready_write)
         ready_write = -1
         while status is None:
-            if time.perf_counter() >= deadline:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
                 raise TimeoutError(f"lolblood did not exit within {timeout:g}s")
-            ready, _, _ = select.select([fd], [], [], 0.05)
-            if ready:
-                read_ready()
+            wait = min(0.05, remaining)
+            if pty_open:
+                ready, _, _ = select.select([fd], [], [], wait)
+                if ready:
+                    read_ready()
+            else:
+                # A closed PTY remains readable with EIO; sleep instead of
+                # busy-polling while the child finishes without descriptors.
+                select.select([], [], [], wait)
             waited, child_status = os.waitpid(pid, os.WNOHANG)
             if waited == pid:
                 status = child_status
         # The child has exited; drain anything still buffered by the PTY.
-        while select.select([fd], [], [], 0)[0]:
-            if not read_ready():
-                break
+        if pty_open:
+            while select.select([fd], [], [], 0)[0]:
+                if not read_ready():
+                    break
     except BaseException:
         if status is None:
             _shutdown_child(pid, fd)
