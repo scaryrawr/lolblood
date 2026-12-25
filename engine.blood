@@ -34,6 +34,7 @@ pub struct Options {
     pub thickness: f64 = DEFAULT_THICKNESS,
     pub splashiness: f64 = DEFAULT_SPLASHINESS,
     pub drips: f64 = DEFAULT_DRIPS,
+    pub theme: Theme = .Blood,
 }
 
 pub fn Options.default() -> Options {
@@ -93,13 +94,18 @@ pub fn Engine.new(rows: u64, cols: u64, opts: Options) -> Engine {
     // A pipe never sees the tty's `\n` -> `\r\n` translation, but whatever is
     // piped in was written expecting it: newline mode puts it back.
     term.feed(std.bytes.of_str(NEWLINE_MODE).view_of())
-    let liquid: Liquid = if opts.thickness == DEFAULT_THICKNESS && opts.splashiness == DEFAULT_SPLASHINESS && opts.drips == DEFAULT_DRIPS {
+    let liquid: Liquid = if opts.theme != .Blood {
+        Liquid.with_theme(rows, cols, opts.thickness, opts.splashiness, opts.drips, opts.theme)
+    } else if opts.thickness == DEFAULT_THICKNESS && opts.splashiness == DEFAULT_SPLASHINESS && opts.drips == DEFAULT_DRIPS {
         Liquid.new(rows, cols)
     } else if opts.drips == DEFAULT_DRIPS {
         Liquid.with_settings(rows, cols, opts.thickness, opts.splashiness)
     } else {
         Liquid.with_tuning(rows, cols, opts.thickness, opts.splashiness, opts.drips)
     }
+    let rend: Renderer = Renderer.new(rows, cols, opts.flat, opts.threshold)
+    rend.theme = opts.theme
+    if opts.theme != .Blood { rend.threshold = std.num.min(opts.threshold, 1) }
     Engine {
         rows: rows,
         cols: cols,
@@ -112,7 +118,7 @@ pub fn Engine.new(rows: u64, cols: u64, opts: Options) -> Engine {
         replies: std.bytes.Bytes.new(),
         events: [],
         liquid: liquid,
-        rend: Renderer.new(rows, cols, opts.flat, opts.threshold),
+        rend: rend,
         cur: blank_samples(rows, cols),
         graphemes: Map.new(),
         delta: Vec.new(),
@@ -484,6 +490,8 @@ pub fn Engine.resize(mut e: Engine, rows: u64, cols: u64) {
     e.liquid = e.liquid.resized(rows, cols)
     e.pixels.clear()
     e.rend = Renderer.new(rows, cols, e.opts.flat, e.opts.threshold)
+    e.rend.theme = e.opts.theme
+    if e.opts.theme != .Blood { e.rend.threshold = std.num.min(e.opts.threshold, 1) }
     e.cur = sample_frame(e.term, rows, cols)
     e.graphemes = sample_graphemes(e.term, e.cur, cols)
     e.delta.clear()

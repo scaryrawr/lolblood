@@ -1,0 +1,201 @@
+namespace lolblood
+
+test "themes accept presets, named colors and exact hex codes" {
+    assert parse_theme("blood") == .Some(.Blood)
+    assert parse_theme("default") == .Some(.Blood)
+    assert parse_theme("lsd").is_none()
+    assert parse_theme("ocean").is_none()
+    assert parse_theme("cyan") == parse_theme("aqua")
+    assert parse_theme("purple") == .Some(.Tint(0xAA55FF))
+    assert parse_theme("#AbC") == .Some(.Tint(0xAABBCC))
+    assert parse_theme("#12abEF") == .Some(.Tint(0x12ABEF))
+    assert parse_theme("0x123456") == .Some(.Tint(0x123456))
+    assert parse_theme("#000") == .Some(.Tint(0))
+    for name in ["", "#", "#12", "#1234", "#12345", "#1234567", "#ggg", "0x", "123456", "rainbow", "#ééé"] {
+        assert parse_theme(name).is_none()
+    }
+}
+
+test "theme CLI defaults to blood and leaves child options untouched" {
+    assert Options.default().theme == .Blood
+    assert parse_args([]).opts.theme == .Blood
+    let cli: Cli = parse_args(["--theme", "purple", "--thickness", "2", "--", "sh", "--theme", "cyan"])
+    assert cli.error == ""
+    assert cli.opts.theme == .Tint(0xAA55FF)
+    assert cli.opts.thickness == 2.0
+    assert cli.command == ["sh", "--theme", "cyan"]
+    assert parse_args(["--theme", "lsd"]).error != ""
+    assert parse_args(["--theme", "ocean"]).error != ""
+    assert parse_args(["--theme", "#0af"]).opts.theme == .Tint(0x00AAFF)
+    assert parse_args(["--theme", "pink"]).error == ""
+    assert parse_args(["--theme", "blood", "--theme", "blue"]).opts.theme == .Tint(0x3388FF)
+    assert parse_args(["--theme"]).error != ""
+    assert parse_args(["--theme", "--flat"]).error != ""
+    assert parse_args(["--theme", "#xyz"]).error != ""
+    assert USAGE.contains("--theme")
+}
+
+test "blood color model preserves the original ramp and shaded pixels" {
+    assert theme_ramp(.Blood) == blood_ramp()
+    let original: Liquid = Liquid.new(8, 16)
+    let explicit: Liquid = Liquid.with_theme(8, 16, 1.0, 1.0, 1.0, .Blood)
+    original.splash(8.0, 8.0, 0.05, 2.0)
+    explicit.splash(8.0, 8.0, 0.05, 2.0)
+    for _t in 0..20 {
+        original.step()
+        explicit.step()
+    }
+    let a: Vec<u32> = []
+    let b: Vec<u32> = []
+    original.shade(1.0, mut a)
+    explicit.shade(1.0, mut b)
+    assert a == b
+}
+
+test "single hue ramps include shaded troughs and bright crests" {
+    let colors: Vec<u32> = [0xAA55FF, 0x40C9FF, 0xFFFFFF, 0x000000]
+    for rgb in colors {
+        let ramp: Vec<u32> = theme_ramp(.Tint(rgb))
+        assert ramp.len() == TINT_STEPS
+        let hue: u32 = if rgb == 0 { 0x404040 } else { rgb }
+        assert ramp[0] == scale_rgb(hue, 0.12)
+        assert ramp[170] == hue
+        assert luminance(ramp[255]) > luminance(ramp[0])
+    }
+}
+
+test "single hue backgrounds visibly respond to waves" {
+    let colors: Vec<u32> = [0xAA55FF, 0x40C9FF, 0xFFFFFF, 0x000000]
+    for rgb in colors {
+        let l: Liquid = Liquid.with_theme(6, 12, 1.0, 1.0, 1.0, .Tint(rgb))
+        let px: Vec<u32> = []
+        l.shade(1.0, mut px)
+        let before: Vec<u32> = px.clone()
+        l.splash(6.0, 6.0, 0.05, 2.0)
+        for _tick in 0..30 {
+            l.ambient()
+            l.step()
+            l.shade(1.0, mut px)
+            assert px.len() == 144
+        }
+        assert px != before
+    }
+}
+
+test "color models keep physical motion and survive resizing and draining" {
+    let blood: Liquid = Liquid.new(6, 12)
+    blood.splash(6.0, 6.0, 0.05, 2.0)
+    blood.step()
+    for theme in [Theme.Tint(0x55AAFF), Theme.Tint(0xAA55FF)] {
+        let l: Liquid = Liquid.with_theme(6, 12, 1.0, 1.0, 1.0, theme)
+        l.splash(6.0, 6.0, 0.05, 2.0)
+        l.step()
+        assert l.height == blood.height
+        assert l.vel == blood.vel
+        let px: Vec<u32> = []
+        l.shade(1.0, mut px)
+        let first: Vec<u32> = px.clone()
+        l.shade(1.0, mut px)
+        assert first == px
+        let resized: Liquid = l.resized(8, 16)
+        assert resized.theme == theme
+        assert resized.ramp == l.ramp
+        resized.shade(0.0, mut px)
+        for c in px { assert c == 0 }
+        let opts: Options = Options.default()
+        opts.theme = theme
+        let eng: Engine = Engine.for_command(6, 12, opts)
+        eng.resize(8, 16)
+        assert eng.liquid.theme == theme
+        assert eng.rend.theme == theme
+    }
+}
+
+test "bright themes choose readable text while preserving readable source colors" {
+    assert theme_ink(DEFAULT_COLOR, 0xFFFFFF) == 0
+    assert theme_ink(DEFAULT_COLOR, 0x000000) == 0xFFFFFF
+    assert theme_ink(0x000000, 0xFFFFFF) == 0
+    assert theme_ink(0xFFFFFF, 0xFFFFFF) == 0
+    for name in ["red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta", "pink", "white", "black", "#40c9ff"] {
+        let .Some(theme) = parse_theme(name) else {
+            assert false
+            return
+        }
+        let bg: u32 = theme_ramp(theme)[0]
+        assert contrast_ratio(theme_ink(DEFAULT_COLOR, bg), bg) >= 4.5
+    }
+    let s: CellSample = blank_samples(1, 1)[0]
+    s.cp = 'A'
+    assert themed_target_for(s, 0xFFFFFF, 0xFFFFFF, false, .Tint(0xFFFFFF)).fg == 0
+    assert themed_target_for(s, 0xFFFFFF, 0xFFFFFF, false, .Blood) == target_for(s, 0xFFFFFF, 0xFFFFFF, false)
+    s.cp = 0
+    s.bg = 0xFFFFFF
+    s.attrs = ATTR_UNDERLINE
+    let line: Target = themed_target_for(s, 0xFFFFFF, 0xFFFFFF, true, .Tint(0xFFFFFF))
+    assert contrast_ratio(line.fg, line.bg) >= 4.5
+    s.cp = 'A'
+    s.attrs = ATTR_REVERSE
+    let reverse: Target = themed_target_for(s, 0xFFFFFF, 0xFFFFFF, false, .Tint(0xFFFFFF))
+    assert contrast_ratio(reverse.fg, reverse.bg) >= 4.5
+}
+
+test "single hue themes stabilize ink but keep animated open water" {
+    let s: CellSample = blank_samples(1, 1)[0]
+    let rgb: u32 = 0x40C9FF
+    let blank: Target = themed_target_for(s, rgb, rgb, false, .Tint(rgb))
+    assert blank.kind == KIND_POOL
+    assert blank.bg == rgb
+    s.cp = 'A'
+    let glyph: Target = themed_target_for(s, rgb, rgb, false, .Tint(rgb))
+    assert glyph.bg == theme_text_bg(.Tint(rgb))
+    let crest: Target = themed_target_for(s, 0xFFFFFF, 0xFFFFFF, false, .Tint(rgb))
+    let trough: Target = themed_target_for(s, 0, 0, false, .Tint(rgb))
+    assert crest == trough
+    assert contrast_ratio(glyph.fg, glyph.bg) >= 4.5
+    s.bg = 0x123456
+    assert themed_target_for(s, rgb, rgb, false, .Tint(rgb)).bg == s.bg
+    s.cp = 0
+    assert themed_target_for(s, rgb, rgb, false, .Tint(rgb)).bg == s.bg
+}
+
+test "stable text remains readable across the RGB cube" {
+    let s: CellSample = blank_samples(1, 1)[0]
+    s.cp = 'A'
+    for r in 0..17 {
+        for g in 0..17 {
+            for b in 0..17 {
+                let rgb: u32 = pack_rgb((r * 15).to_u32(), (g * 15).to_u32(), (b * 15).to_u32())
+                let target: Target = themed_target_for(s, rgb, rgb, false, .Tint(rgb))
+                assert target.bg == theme_text_bg(.Tint(rgb))
+                assert contrast_ratio(target.fg, target.bg) >= 4.5
+            }
+        }
+    }
+}
+
+test "every named and hex palette has fine channel steps and preserves its redraw threshold on resize" {
+    for name in ["red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta", "pink", "white", "black", "#40c9ff"] {
+        let .Some(theme) = parse_theme(name) else {
+            assert false
+            return
+        }
+        let ramp: Vec<u32> = theme_ramp(theme)
+        assert ramp.len() == 256
+        for i in 1..ramp.len() {
+            let a: u32 = ramp[i - 1]
+            let b: u32 = ramp[i]
+            assert std.num.max(red_of(a), red_of(b)) - std.num.min(red_of(a), red_of(b)) <= 3
+            assert std.num.max(green_of(a), green_of(b)) - std.num.min(green_of(a), green_of(b)) <= 3
+            assert std.num.max(blue_of(a), blue_of(b)) - std.num.min(blue_of(a), blue_of(b)) <= 3
+        }
+        let opts: Options = Options.default()
+        opts.theme = theme
+        let eng: Engine = Engine.for_command(6, 12, opts)
+        assert eng.rend.threshold == 1
+        eng.resize(8, 16)
+        assert eng.rend.threshold == 1
+        assert eng.liquid.ramp.len() == 256
+    }
+    assert Engine.new(6, 12, Options.default()).rend.threshold == 3
+    assert theme_ramp(.Blood).len() == 64
+}

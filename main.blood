@@ -9,7 +9,7 @@ usage: COMMAND | lolblood [options]
        lolblood [options] -- COMMAND [args...]
 
 Whatever a program draws (sl, cmatrix, cat of a large file, ...) is shown on
-the alternate screen over a red liquid that ripples where the output moves.
+the alternate screen over a liquid that ripples where the output moves.
 When the stream ends the pool drains and the terminal is handed back; plain
 text is then written out as the program wrote it. When stdout is not a
 terminal the stream is copied through untouched.
@@ -17,6 +17,10 @@ Command mode launches a shell or TUI in its own terminal. Foreground updates
 run independently of the liquid frame rate.
 
 options:
+  --theme MODEL
+               blood (default), a color name, or '#RGB'/'#RRGGBB'
+               names: red, orange, yellow, green, cyan, blue, purple, magenta,
+               pink, white, black (aqua aliases cyan; default aliases blood)
   --fps N      frames per second (5-120, default 30)
   --mouse MODE command mode: follow app (auto, default), capture clicks and
                drags even at a shell prompt (always), or disable effects (off)
@@ -116,6 +120,14 @@ pub fn parse_args(args: [str]) -> Cli {
             cli.opts.flat = true
         } else if a == "--no-pace" {
             cli.opts.pace = false
+        } else if a == "--theme" {
+            i += 1
+            let name: str = if i < args.len() { args[i] } else { "" }
+            if parse_theme(name) is .Some(theme) {
+                cli.opts.theme = theme
+            } else {
+                cli.error = "--theme needs blood, a color name or a hex color (#RGB or #RRGGBB)"
+            }
         } else if a == "--mouse" {
             i += 1
             let mode: str = if i < args.len() { args[i] } else { "" }
