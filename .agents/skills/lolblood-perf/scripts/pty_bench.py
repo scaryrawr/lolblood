@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import errno
 import fcntl
 import json
@@ -28,17 +29,28 @@ ALTERNATE_TRANSITION = re.compile(
 SHUTDOWN_GRACE_SECONDS = 1.0
 
 
-def _shutdown_child(pid: int, fd: int) -> None:
-    """Terminate and reap a child without leaving a blocked PTY writer."""
+def _signal_process_group(pid: int, sig: int) -> None:
+    """Signal the PTY process group, falling back to the direct child."""
     try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
+        os.killpg(pid, sig)
+        return
+    except (ProcessLookupError, PermissionError):
+        # The child may not have established its process group yet.
+        pass
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        # Cleanup is best-effort; the caller still attempts to reap the child.
         pass
 
+
+def _shutdown_child(pid: int, fd: int) -> None:
+    """Terminate and reap a child without leaving a blocked PTY writer."""
     deadline = time.monotonic() + SHUTDOWN_GRACE_SECONDS
     pty_open = True
     reaped = False
     try:
+        _signal_process_group(pid, signal.SIGTERM)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -65,15 +77,27 @@ def _shutdown_child(pid: int, fd: int) -> None:
                 reaped = True
                 return
     finally:
-        if not reaped:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                os.waitpid(pid, 0)
-            except ChildProcessError:
-                pass
+        # The direct child may exit on SIGTERM while a process-group
+        # descendant remains. Always attempt both cleanup and reaping.
+        try:
+            _signal_process_group(pid, signal.SIGKILL)
+        finally:
+            if not reaped:
+                try:
+                    os.waitpid(pid, 0)
+                except ChildProcessError:
+                    pass
+
+
+def _drain_pty(
+    fd: int, read_ready: Callable[[], bool], deadline: float, timeout: float
+) -> None:
+    """Drain buffered output without exceeding the benchmark deadline."""
+    while select.select([fd], [], [], 0)[0]:
+        if time.perf_counter() >= deadline:
+            raise TimeoutError(f"lolblood output drain exceeded {timeout:g}s")
+        if not read_ready():
+            return
 
 
 def positive_int(value: str) -> int:
@@ -158,6 +182,7 @@ def run_once(
     last_alternate_enter: bool | None = None
     tail = b""
     status: int | None = None
+    pty_open = True
 
     def consume(chunk: bytes) -> None:
         nonlocal output_bytes, saw_enter, last_alternate_enter, tail
@@ -170,13 +195,16 @@ def run_once(
         tail = data[-32:]
 
     def read_ready() -> bool:
+        nonlocal pty_open
         try:
             chunk = os.read(fd, 65536)
         except OSError as error:
             if error.errno == errno.EIO:
+                pty_open = False
                 return False
             raise
         if not chunk:
+            pty_open = False
             return False
         consume(chunk)
         return True
@@ -190,42 +218,57 @@ def run_once(
         os.close(ready_write)
         ready_write = -1
         while status is None:
-            if time.perf_counter() >= deadline:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
                 raise TimeoutError(f"lolblood did not exit within {timeout:g}s")
-            ready, _, _ = select.select([fd], [], [], 0.05)
-            if ready:
-                read_ready()
+            wait = min(0.05, remaining)
+            if pty_open:
+                ready, _, _ = select.select([fd], [], [], wait)
+                if ready:
+                    read_ready()
+            else:
+                # A closed PTY remains readable with EIO; sleep instead of
+                # busy-polling while the child finishes without descriptors.
+                select.select([], [], [], wait)
             waited, child_status = os.waitpid(pid, os.WNOHANG)
             if waited == pid:
                 status = child_status
-        # The child has exited; drain anything still buffered by the PTY.
-        while select.select([fd], [], [], 0)[0]:
-            if not read_ready():
-                break
+        # A descendant can keep the PTY readable, so bound draining by the
+        # original deadline rather than letting it extend the benchmark.
+        if pty_open:
+            _drain_pty(fd, read_ready, deadline, timeout)
     except BaseException:
-        if status is None:
-            _shutdown_child(pid, fd)
+        # Release an early child before waiting for it during shutdown.
+        if ready_write >= 0:
+            os.close(ready_write)
+            ready_write = -1
+        _shutdown_child(pid, fd)
         raise
+    else:
+        # Validation failures must also pass through the cleanup in finally.
+        exit_code = os.waitstatus_to_exitcode(status)
+        if exit_code != 0:
+            raise RuntimeError(f"lolblood exited with status {exit_code}")
+        if not saw_enter or last_alternate_enter is not False:
+            raise RuntimeError(
+                "lolblood did not restore the alternate screen; "
+                f"output_bytes={output_bytes}, enter={saw_enter}, "
+                f"restored={last_alternate_enter is False}"
+            )
+        return {
+            "seconds": time.perf_counter() - start,
+            "exit_code": exit_code,
+            "output_bytes": output_bytes,
+            "alternate_screen": True,
+        }
     finally:
         if ready_write >= 0:
             os.close(ready_write)
+        if status is not None:
+            # The direct child is reaped; clean up any remaining group members
+            # on success as well as on exit/validation failures.
+            _signal_process_group(pid, signal.SIGKILL)
         os.close(fd)
-
-    exit_code = os.waitstatus_to_exitcode(status)
-    if exit_code != 0:
-        raise RuntimeError(f"lolblood exited with status {exit_code}")
-    if not saw_enter or last_alternate_enter is not False:
-        raise RuntimeError(
-            "lolblood did not restore the alternate screen; "
-            f"output_bytes={output_bytes}, enter={saw_enter}, "
-            f"restored={last_alternate_enter is False}"
-        )
-    return {
-        "seconds": time.perf_counter() - start,
-        "exit_code": exit_code,
-        "output_bytes": output_bytes,
-        "alternate_screen": True,
-    }
 
 
 def main() -> int:
